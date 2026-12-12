@@ -369,7 +369,6 @@ export function NoviSadMap({
                 <path d="M 375 255 Q 435 315 490 365 L 615 435" />
                 <path d="M 490 365 L 435 505 L 525 615 L 695 605 L 785 485 L 745 335 L 615 435" />
                 <path d="M 175 345 Q 280 480 435 505" />
-                <path d="M 745 335 Q 895 355 1030 480" />
               </g>
 
               {/* Hand-Inked Trees (Limanski Park, Dunavski Park & Campus Groves) */}

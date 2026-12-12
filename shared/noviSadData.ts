@@ -132,13 +132,37 @@ export const NOVI_SAD_FACULTIES: FacultyInfo[] = [
 ];
 
 export const NOVI_SAD_DEPARTMENTS: DepartmentInfo[] = [
-  // FTN
-  { id: 'ftn_siit', facultyId: 'ftn', name: 'Softversko inženjerstvo i informacione tehnologije', shortCode: 'SIIT' },
-  { id: 'ftn_ra', facultyId: 'ftn', name: 'Računarstvo i automatika', shortCode: 'RA' },
-  { id: 'ftn_meha', facultyId: 'ftn', name: 'Mehatronika, robotika i automatizacija', shortCode: 'MEHA' },
-  { id: 'ftn_arh', facultyId: 'ftn', name: 'Arhitektura i urbanizam', shortCode: 'ARH' },
+  // FTN - Osnovne akademske studije
+  { id: 'ftn_aui', facultyId: 'ftn', name: 'Animacija u inženjerstvu', shortCode: 'AUI' },
+  { id: 'ftn_arh', facultyId: 'ftn', name: 'Arhitektura', shortCode: 'ARH' },
+  { id: 'ftn_bmi', facultyId: 'ftn', name: 'Biomedicinsko inženjerstvo', shortCode: 'BMI' },
+  { id: 'ftn_cet', facultyId: 'ftn', name: 'Čiste energetske tehnologije', shortCode: 'ČET' },
+  { id: 'ftn_eet', facultyId: 'ftn', name: 'Energetika, elektronika i telekomunikacije', shortCode: 'EET' },
+  { id: 'ftn_ept', facultyId: 'ftn', name: 'Energetika i procesna tehnika', shortCode: 'EPT' },
+  { id: 'ftn_geo', facultyId: 'ftn', name: 'Geodezija i geoinformatika', shortCode: 'GEO' },
+  { id: 'ftn_grid', facultyId: 'ftn', name: 'Grafičko inženjerstvo i dizajn', shortCode: 'GRID' },
   { id: 'ftn_gradj', facultyId: 'ftn', name: 'Građevinarstvo', shortCode: 'GRAĐ' },
-  { id: 'ftn_iim', facultyId: 'ftn', name: 'Industrijsko inženjerstvo i menadžment', shortCode: 'IIM' },
+  { id: 'ftn_ii', facultyId: 'ftn', name: 'Industrijsko inženjerstvo', shortCode: 'II' },
+  { id: 'ftn_ini', facultyId: 'ftn', name: 'Informacioni inženjering', shortCode: 'INI' },
+  { id: 'ftn_im', facultyId: 'ftn', name: 'Inženjerski menadžment', shortCode: 'IM' },
+  { id: 'ftn_iis', facultyId: 'ftn', name: 'Inženjerstvo informacionih sistema', shortCode: 'IIS' },
+  { id: 'ftn_izr', facultyId: 'ftn', name: 'Inženjerstvo zaštite na radu', shortCode: 'IZR' },
+  { id: 'ftn_izzs', facultyId: 'ftn', name: 'Inženjerstvo zaštite životne sredine', shortCode: 'IZŽS' },
+  { id: 'ftn_mkm', facultyId: 'ftn', name: 'Mehanizacija i konstrukciono mašinstvo', shortCode: 'MKM' },
+  { id: 'ftn_meha', facultyId: 'ftn', name: 'Mehatronika', shortCode: 'MEHA' },
+  { id: 'ftn_mir', facultyId: 'ftn', name: 'Merenje i regulacija', shortCode: 'MIR' },
+  { id: 'ftn_pst', facultyId: 'ftn', name: 'Poštanski saobraćaj i telekomunikacije', shortCode: 'PST' },
+  { id: 'ftn_psi', facultyId: 'ftn', name: 'Primenjeno softversko inženjerstvo', shortCode: 'PSI' },
+  { id: 'ftn_pm', facultyId: 'ftn', name: 'Proizvodno mašinstvo', shortCode: 'PM' },
+  { id: 'ftn_ra', facultyId: 'ftn', name: 'Računarstvo i automatika', shortCode: 'RA' },
+  { id: 'ftn_saob', facultyId: 'ftn', name: 'Saobraćaj i transport', shortCode: 'SAOB' },
+  { id: 'ftn_scen', facultyId: 'ftn', name: 'Scenska arhitektura, tehnika i dizajn', shortCode: 'SCEN' },
+  { id: 'ftn_siit', facultyId: 'ftn', name: 'Softversko inženjerstvo i informacione tehnologije', shortCode: 'SIIT' },
+  { id: 'ftn_tmdt', facultyId: 'ftn', name: 'Tehnička mehanika i dizajn u tehnici', shortCode: 'TMDT' },
+  { id: 'ftn_urkdp', facultyId: 'ftn', name: 'Upravljanje rizikom od katastrofalnih događaja i požara', shortCode: 'URKDP' },
+  // FTN - Osnovne strukovne studije
+  { id: 'ftn_elt', facultyId: 'ftn', name: 'Elektrotehnika (strukovne studije)', shortCode: 'ELT' },
+  { id: 'ftn_sit', facultyId: 'ftn', name: 'Softverske i informacione tehnologije (strukovne studije)', shortCode: 'SIT' },
   // PMF
   { id: 'pmf_inf', facultyId: 'pmf', name: 'Računarske nauke i informatika', shortCode: 'INF' },
   { id: 'pmf_mat', facultyId: 'pmf', name: 'Matematika', shortCode: 'MAT' },
