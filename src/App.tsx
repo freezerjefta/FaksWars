@@ -1,12 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
-import { Gamepad2, LogIn, LogOut, Map as MapIcon, Swords, Trophy, User as UserIcon } from 'lucide-react';
+import {
+  ExternalLink,
+  Gamepad2,
+  LogIn,
+  LogOut,
+  Map as MapIcon,
+  Swords,
+  Trophy,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
 import { auth } from './firebase';
 import { NOVI_SAD_FACULTIES } from '../shared/noviSadData';
 import type {
@@ -43,11 +55,51 @@ import { ProfileAndFriendsView } from './components/ProfileAndFriendsView';
 
 type TabKey = 'map' | 'battles' | 'practice' | 'leaderboards' | 'profile';
 
+function formatAuthError(err: unknown): { message: string; popupBlocked: boolean } {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+
+  switch (code) {
+    case 'auth/popup-blocked':
+    case 'auth/operation-not-supported-in-this-environment':
+      return {
+        message:
+          'Pregledač je blokirao Google prozor za prijavu. Dozvoli iskačuće prozore (Pop-ups) ili otvori aplikaciju u novom tabu.',
+        popupBlocked: true,
+      };
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return {
+        message: 'Prozor za Google prijavu je zatvoren pre završetka. Pokušaj ponovo.',
+        popupBlocked: false,
+      };
+    case 'auth/unauthorized-domain':
+      return {
+        message: `Domen "${window.location.hostname}" nije autorizovan za Google prijavu u Firebase podešavanjima.`,
+        popupBlocked: false,
+      };
+    case 'auth/network-request-failed':
+      return {
+        message: 'Greška u mreži prilikom Google prijave. Proveri internet konekciju.',
+        popupBlocked: false,
+      };
+    default:
+      return {
+        message: err instanceof Error ? err.message : 'Prijava putem Google naloga nije uspela.',
+        popupBlocked: false,
+      };
+  }
+}
+
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfilePublic | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(false);
 
   const [activeTab, setActiveTab] = useState<TabKey>('map');
   const [selectedFacultyId, setSelectedFacultyId] = useState<string>(NOVI_SAD_FACULTIES[0].id);
@@ -61,6 +113,7 @@ export default function App() {
   const [preselectedDefender, setPreselectedDefender] = useState<ClanDoc | null>(null);
   const [showCrestModal, setShowCrestModal] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [popupBlocked, setPopupBlocked] = useState(false);
 
   const loadWorldData = useCallback(async (userProfile: UserProfilePublic | null) => {
     try {
@@ -88,40 +141,84 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    getRedirectResult(auth).catch((err) => {
+      const formatted = formatAuthError(err);
+      setAuthError(formatted.message);
+      setPopupBlocked(formatted.popupBlocked);
+    });
+
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
-      if (user) {
-        await ensureStarterWorldSeeded();
-        const existingProfile = await getUserProfile(user.uid).catch(() => null);
-        if (existingProfile) {
-          setProfile(existingProfile);
-          setNeedsOnboarding(false);
-          setSelectedFacultyId(existingProfile.facultyId);
-          await loadWorldData(existingProfile);
+      setProfileLoading(Boolean(user));
+      try {
+        if (user) {
+          setAuthError('');
+          setPopupBlocked(false);
+          await ensureStarterWorldSeeded();
+          const existingProfile = await getUserProfile(user.uid).catch(() => null);
+          if (existingProfile) {
+            setProfile(existingProfile);
+            setNeedsOnboarding(false);
+            setSelectedFacultyId(existingProfile.facultyId);
+            await loadWorldData(existingProfile);
+          } else {
+            setProfile(null);
+            setNeedsOnboarding(true);
+            await loadWorldData(null);
+          }
         } else {
           setProfile(null);
-          setNeedsOnboarding(true);
+          setNeedsOnboarding(false);
+          setBattles([]);
+          setFriendships([]);
           await loadWorldData(null);
         }
-      } else {
-        setProfile(null);
-        setNeedsOnboarding(false);
-        setBattles([]);
-        setFriendships([]);
-        await loadWorldData(null);
+      } catch (err) {
+        console.error('Auth state transition error:', err);
+      } finally {
+        setProfileLoading(false);
+        setAuthReady(true);
       }
-      setAuthReady(true);
     });
     return unsub;
   }, [loadWorldData]);
 
   async function handleGoogleLogin() {
+    if (signingIn) return;
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    const popupPromise = signInWithPopup(auth, provider);
     setAuthError('');
+    setPopupBlocked(false);
+    setSigningIn(true);
+
+    const safetyTimer = window.setTimeout(() => {
+      setSigningIn(false);
+    }, 15000);
+
     try {
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
+      await popupPromise;
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Prijava nije uspela.');
+      const formatted = formatAuthError(err);
+      const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
+
+      if (formatted.popupBlocked && !isInIframe) {
+        try {
+          await signInWithRedirect(auth, provider);
+          return;
+        } catch (redirErr) {
+          const redirFormatted = formatAuthError(redirErr);
+          setAuthError(redirFormatted.message);
+          setPopupBlocked(redirFormatted.popupBlocked);
+        }
+      } else {
+        setAuthError(formatted.message);
+        setPopupBlocked(formatted.popupBlocked);
+      }
+    } finally {
+      window.clearTimeout(safetyTimer);
+      setSigningIn(false);
     }
   }
 
@@ -238,20 +335,45 @@ export default function App() {
           ) : (
             <button
               type="button"
+              disabled={signingIn}
               onClick={handleGoogleLogin}
-              className="px-4 py-2 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm"
+              className="px-4 py-2 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm disabled:opacity-60"
             >
               <LogIn className="w-3.5 h-3.5" />
-              Prijavi se
+              {signingIn ? 'Prijavljivanje...' : 'Prijavi se'}
             </button>
           )}
         </div>
       </header>
 
       {authError && (
-        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-3">
-          <div className="px-4 py-2.5 rounded-xl bg-[#9E2A2B]/12 border border-[#9E2A2B]/40 text-xs text-[#7F1D1D] font-medium">
-            {authError}
+        <div className="sticky top-14 z-30 max-w-7xl mx-auto w-full px-4 sm:px-6 pt-3">
+          <div className="px-4 py-3 rounded-xl bg-[#FBF3E4] border border-[#9E2A2B]/60 text-xs text-[#7F1D1D] font-medium shadow-md flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1 flex-1 min-w-[200px]">
+              <p>{authError}</p>
+              {popupBlocked && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-bold underline text-[#9E2A2B] hover:text-[#6E1A1B]"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Otvori aplikaciju u novom tabu za Google prijavu
+                </a>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError('');
+                setPopupBlocked(false);
+              }}
+              className="p-1.5 rounded-lg hover:bg-[#9E2A2B]/10 text-[#7F1D1D]"
+              aria-label="Zatvori obaveštenje"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
       )}
@@ -286,11 +408,37 @@ export default function App() {
               </p>
               <button
                 type="button"
+                disabled={signingIn}
                 onClick={handleGoogleLogin}
-                className="px-6 py-3 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
+                className="px-6 py-3 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-sm inline-flex items-center gap-2 transition-colors shadow-sm disabled:opacity-60"
               >
-                <LogIn className="w-4 h-4" /> Prijavi se Google nalogom
+                <LogIn className="w-4 h-4" />
+                {signingIn ? 'Otvaranje Google prijave...' : 'Prijavi se Google nalogom'}
               </button>
+              {authError && (
+                <div className="pt-2 text-xs text-[#7F1D1D] font-medium space-y-1.5">
+                  <p>{authError}</p>
+                  {popupBlocked && typeof window !== 'undefined' && (
+                    <a
+                      href={window.location.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-bold underline text-[#9E2A2B]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Otvori u novom tabu
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+        {(activeTab === 'battles' || activeTab === 'practice' || activeTab === 'profile') &&
+          firebaseUser &&
+          profileLoading && (
+            <div className="max-w-lg mx-auto my-12 bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-8 text-center text-sm text-[#5C442E]">
+              Učitavanje studentskog profila...
             </div>
           )}
 
