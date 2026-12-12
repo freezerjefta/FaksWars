@@ -379,7 +379,7 @@ export function NoviSadMap({
                   [615, 225], [636, 214], [654, 228], [672, 216],
                   [845, 285], [866, 298], [886, 284],
                   [255, 225], [276, 238], [295, 224],
-                  [750, 668], [772, 658], [790, 672],
+                  [732, 632], [754, 620], [774, 634],
                 ].map(([tx, ty], i) => (
                   <g key={`tree-${i}`} transform={`translate(${tx}, ${ty})`}>
                     <line x1="0" y1="6" x2="0" y2="13" stroke="#2A1D12" strokeWidth="1.5" />
@@ -414,53 +414,81 @@ export function NoviSadMap({
                 KLINIČKI CENTAR
               </text>
 
-              {/* Danube River */}
+              {/* Danube River (Bačka bank -> Srem bank true dual-bank channel) */}
               <path
-                d="M 0 725 Q 305 695 565 732 T 955 545 T 1135 200 L 1200 135 L 1200 415 Q 1035 668 795 775 L 0 800 Z"
+                d="M -10 688 C 240 676, 490 704, 710 668 C 860 642, 955 520, 1025 350 C 1065 250, 1105 140, 1145 -10 L 1215 -10 C 1175 180, 1138 295, 1095 405 C 1025 585, 925 718, 755 748 C 515 788, 260 760, -10 772 Z"
                 fill="url(#danube-grad)"
                 stroke="#2A1D12"
                 strokeWidth="2.2"
               />
               {/* Hand-drawn River Ripple & Wave Flourishes */}
-              <g fill="none" stroke="#D9E7E8" strokeOpacity="0.45" strokeWidth="1.6" strokeLinecap="round">
-                <path d="M 155 752 Q 175 745 195 752 T 235 752" />
-                <path d="M 580 748 Q 600 741 620 748 T 660 748" />
-                <path d="M 960 588 Q 980 581 1000 588" />
-                <path d="M 1068 398 Q 1088 391 1108 398" />
+              <g fill="none" stroke="#D9E7E8" strokeOpacity="0.48" strokeWidth="1.6" strokeLinecap="round">
+                <path d="M 190 725 Q 210 718 230 725 T 270 725" />
+                <path d="M 505 730 Q 525 723 545 730 T 585 730" />
+                <path d="M 982 500 Q 1002 493 1022 500" />
+                <path d="M 1068 310 Q 1088 303 1108 310" />
               </g>
               {/* Outer Parchment Ink Wave Flourishes */}
               <g fill="none" stroke="#5A422B" strokeOpacity="0.45" strokeWidth="1.7" strokeLinecap="round">
                 <path d="M 55 74 Q 67 63 79 74 Q 91 63 103 74" />
-                <path d="M 1015 68 Q 1027 57 1039 68 Q 1051 57 1063 68" />
+                <path d="M 1005 68 Q 1017 57 1029 68 Q 1041 57 1053 68" />
                 <path d="M 68 488 Q 80 477 92 488 Q 104 477 116 488" />
               </g>
-              <text x="992" y="582" fill="#E8DFCE" fillOpacity="0.9" fontSize="15" fontWeight="700" letterSpacing="2.4" fontFamily="Cinzel, serif" transform="rotate(-38 992 582)">
+              <text x="836" y="672" textAnchor="middle" fill="#E8DFCE" fillOpacity="0.92" fontSize="14.5" fontWeight="700" letterSpacing="2.4" fontFamily="Cinzel, serif" transform="rotate(-28 836 672)">
                 DUNAV
               </text>
 
-              {/* Hand-Inked Stone Bridges */}
-              <g stroke="#2A1D12" strokeWidth="1.6" fill="#B59870">
-                <polygon points="325,688 344,684 364,786 345,790" />
-                <polygon points="865,455 880,442 992,528 977,541" />
-                <polygon points="945,318 960,305 1076,385 1061,398" />
-              </g>
+              {/* Hand-Inked Stone Bridges Spanning Bank-to-Bank Across the Danube */}
+              {[
+                { x1: 356, y1: 678, x2: 376, y2: 782 },
+                { x1: 888, y1: 553, x2: 972, y2: 643 },
+                { x1: 1068, y1: 200, x2: 1161, y2: 255 },
+              ].map((b, idx) => {
+                const dx = b.x2 - b.x1;
+                const dy = b.y2 - b.y1;
+                const len = Math.hypot(dx, dy) || 1;
+                const nx = (-dy / len) * 9;
+                const ny = (dx / len) * 9;
+                const deckPts = `${b.x1 + nx},${b.y1 + ny} ${b.x2 + nx},${b.y2 + ny} ${b.x2 - nx},${b.y2 - ny} ${b.x1 - nx},${b.y1 - ny}`;
+                return (
+                  <g key={`bridge-${idx}`}>
+                    <polygon points={deckPts} fill="#C6AA7E" stroke="#2A1D12" strokeWidth="1.7" strokeLinejoin="round" />
+                    <line
+                      x1={b.x1 + nx * 0.65}
+                      y1={b.y1 + ny * 0.65}
+                      x2={b.x2 + nx * 0.65}
+                      y2={b.y2 + ny * 0.65}
+                      stroke="#5A422B"
+                      strokeWidth="1.1"
+                    />
+                    <line
+                      x1={b.x1 - nx * 0.65}
+                      y1={b.y1 - ny * 0.65}
+                      x2={b.x2 - nx * 0.65}
+                      y2={b.y2 - ny * 0.65}
+                      stroke="#5A422B"
+                      strokeWidth="1.1"
+                    />
+                  </g>
+                );
+              })}
 
-              {/* Petrovaradin Fortress Hand-Inked Citadel + Fruška Gora Foothills */}
+              {/* Petrovaradin Fortress Hand-Inked Citadel + Fruška Gora Foothills (Srem Bank) */}
               <g stroke="#2A1D12" strokeWidth="1.8" fill="#A98B65" strokeLinejoin="round">
-                <path d="M 1034 522 L 1058 480 L 1090 480 L 1104 460 L 1138 475 L 1160 506 L 1142 570 L 1048 575 Z" />
-                <rect x="1074" y="492" width="16" height="26" fill="#2A1D12" />
-                <rect x="1110" y="486" width="14" height="24" fill="#2A1D12" />
+                <path d="M 1054 532 L 1076 492 L 1106 492 L 1120 472 L 1152 486 L 1172 516 L 1154 576 L 1066 580 Z" />
+                <rect x="1090" y="504" width="15" height="24" fill="#2A1D12" />
+                <rect x="1126" y="498" width="13" height="22" fill="#2A1D12" />
                 {/* Foothill ridges */}
-                <path d="M 1026 702 L 1066 645 L 1105 702 M 1066 645 L 1076 674 L 1058 684" fill="none" strokeWidth="2.2" />
-                <path d="M 1092 718 L 1136 656 L 1180 718 M 1136 656 L 1147 686 L 1128 696" fill="none" strokeWidth="2.2" />
+                <path d="M 1018 712 L 1058 655 L 1098 712 M 1058 655 L 1068 684 L 1050 694" fill="none" strokeWidth="2.2" />
+                <path d="M 1086 732 L 1130 670 L 1174 732 M 1130 670 L 1141 700 L 1122 710" fill="none" strokeWidth="2.2" />
               </g>
-              <text x="1100" y="602" textAnchor="middle" fill="#3B2918" fontSize="11.5" fontWeight="700" letterSpacing="1.2" fontFamily="Cinzel, serif">
+              <text x="1114" y="608" textAnchor="middle" fill="#3B2918" fontSize="11.5" fontWeight="700" letterSpacing="1.2" fontFamily="Cinzel, serif">
                 PETROVARADIN
               </text>
 
-              {/* Engraved Bottom-Left Compass Rose */}
-              <g transform="translate(72, 718)" stroke="#2A1D12" strokeWidth="1.3">
-                <circle cx="0" cy="0" r="25" fill="#EFE2C8" fillOpacity="0.88" />
+              {/* Engraved Bottom-Left Compass Rose (Dry Parchment Above Danube) */}
+              <g transform="translate(72, 608)" stroke="#2A1D12" strokeWidth="1.3">
+                <circle cx="0" cy="0" r="25" fill="#EFE2C8" fillOpacity="0.9" />
                 <polygon points="0,-28 4.5,-4.5 0,0" fill="#2A1D12" />
                 <polygon points="0,-28 -4.5,-4.5 0,0" fill="#D4BC93" />
                 <polygon points="0,28 4.5,4.5 0,0" fill="#D4BC93" />

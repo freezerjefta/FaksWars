@@ -136,18 +136,24 @@ export default function App() {
         setFriendships(myFriends);
       }
     } catch (err) {
-      console.error('Failed loading world data:', err);
+      if (!(err instanceof Error && err.message.startsWith('{"error":'))) {
+        console.error('Failed loading world data:', err);
+      }
     }
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
     getRedirectResult(auth).catch((err) => {
+      if (cancelled) return;
       const formatted = formatAuthError(err);
       setAuthError(formatted.message);
       setPopupBlocked(formatted.popupBlocked);
     });
 
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (cancelled) return;
       setFirebaseUser(user);
       setProfileLoading(Boolean(user));
       try {
@@ -156,6 +162,7 @@ export default function App() {
           setPopupBlocked(false);
           await ensureStarterWorldSeeded();
           const existingProfile = await getUserProfile(user.uid).catch(() => null);
+          if (cancelled) return;
           if (existingProfile) {
             setProfile(existingProfile);
             setNeedsOnboarding(false);
@@ -176,11 +183,16 @@ export default function App() {
       } catch (err) {
         console.error('Auth state transition error:', err);
       } finally {
-        setProfileLoading(false);
-        setAuthReady(true);
+        if (!cancelled) {
+          setProfileLoading(false);
+          setAuthReady(true);
+        }
       }
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [loadWorldData]);
 
   async function handleGoogleLogin() {
