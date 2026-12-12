@@ -77,7 +77,7 @@ function formatAuthError(err: unknown): { message: string; popupBlocked: boolean
       };
     case 'auth/unauthorized-domain':
       return {
-        message: `Domen "${window.location.hostname}" nije autorizovan za Google prijavu u Firebase podešavanjima.`,
+        message: `Domen "${window.location.hostname}" nije dodat u Firebase Console (Authentication → Settings → Authorized domains).`,
         popupBlocked: false,
       };
     case 'auth/network-request-failed':
@@ -415,22 +415,6 @@ export default function App() {
                 <LogIn className="w-4 h-4" />
                 {signingIn ? 'Otvaranje Google prijave...' : 'Prijavi se Google nalogom'}
               </button>
-              {authError && (
-                <div className="pt-2 text-xs text-[#7F1D1D] font-medium space-y-1.5">
-                  <p>{authError}</p>
-                  {popupBlocked && typeof window !== 'undefined' && (
-                    <a
-                      href={window.location.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-bold underline text-[#9E2A2B]"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      Otvori u novom tabu
-                    </a>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
