@@ -237,9 +237,12 @@ export function NoviSadMap({
       <div className="lg:col-span-8 bg-[#F5ECD9] border border-[#B99C72] rounded-2xl overflow-hidden flex flex-col shadow-[0_6px_22px_rgba(42,29,18,0.1)]">
         <div className="relative min-h-[136px] sm:min-h-[152px] overflow-hidden border-b border-[#B99C72] flex items-end">
           <img
-            src="/assets/aistudio/image_8a6290a1.png"
-            alt="Kartografska ilustracija hronike Novog Sada"
-            referrerPolicy="no-referrer"
+            src="/assets/parchment-map-bg.png"
+            alt=""
+            aria-hidden="true"
+            onError={(e) => {
+              e.currentTarget.style.display = 'none';
+            }}
             className="absolute inset-0 w-full h-full object-cover object-center opacity-55 sepia-[0.15]"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-[#F5ECD9] via-[#EFE0C4]/75 to-[#DFCAA4]/30" />
