@@ -1,0 +1,307 @@
+import type {
+  AvatarConfig,
+  CrestConfig,
+  DepartmentInfo,
+  FacultyInfo,
+  GameStatsMap,
+  MiniGameType,
+  StudyYear,
+} from './types.ts';
+
+export const NOVI_SAD_FACULTIES: FacultyInfo[] = [
+  {
+    id: 'ftn',
+    name: 'Fakultet tehničkih nauka',
+    shortName: 'FTN',
+    latitude: 45.2466,
+    longitude: 19.8515,
+    address: 'Trg Dositeja Obradovića 6',
+    campusZone: 'kampus',
+    mapX: 615,
+    mapY: 435,
+    accentColor: '#F59E0B',
+  },
+  {
+    id: 'pmf',
+    name: 'Prirodno-matematički fakultet',
+    shortName: 'PMF',
+    latitude: 45.2454,
+    longitude: 19.8529,
+    address: 'Trg Dositeja Obradovića 3',
+    campusZone: 'kampus',
+    mapX: 785,
+    mapY: 485,
+    accentColor: '#38BDF8',
+  },
+  {
+    id: 'mfns',
+    name: 'Medicinski fakultet',
+    shortName: 'MFNS',
+    latitude: 45.2506,
+    longitude: 19.8235,
+    address: 'Hajduk Veljkova 3',
+    campusZone: 'bolnica',
+    mapX: 175,
+    mapY: 345,
+    accentColor: '#EF4444',
+  },
+  {
+    id: 'pfns',
+    name: 'Pravni fakultet',
+    shortName: 'PFNS',
+    latitude: 45.2449,
+    longitude: 19.8511,
+    address: 'Trg Dositeja Obradovića 1',
+    campusZone: 'kampus',
+    mapX: 435,
+    mapY: 505,
+    accentColor: '#A855F7',
+  },
+  {
+    id: 'efns',
+    name: 'Ekonomski fakultet (NS)',
+    shortName: 'EFNS',
+    latitude: 45.2441,
+    longitude: 19.8495,
+    address: 'Dr Sime Miloševića 16',
+    campusZone: 'kampus',
+    mapX: 525,
+    mapY: 615,
+    accentColor: '#10B981',
+  },
+  {
+    id: 'ffns',
+    name: 'Filozofski fakultet',
+    shortName: 'FFNS',
+    latitude: 45.2476,
+    longitude: 19.8535,
+    address: 'Dr Zorana Đinđića 2',
+    campusZone: 'kampus',
+    mapX: 745,
+    mapY: 335,
+    accentColor: '#FB923C',
+  },
+  {
+    id: 'pf',
+    name: 'Poljoprivredni fakultet',
+    shortName: 'Poljoprivredni',
+    latitude: 45.2469,
+    longitude: 19.8493,
+    address: 'Trg Dositeja Obradovića 8',
+    campusZone: 'kampus',
+    mapX: 490,
+    mapY: 365,
+    accentColor: '#84CC16',
+  },
+  {
+    id: 'tfns',
+    name: 'Tehnološki fakultet',
+    shortName: 'Tehnološki',
+    latitude: 45.2435,
+    longitude: 19.8519,
+    address: 'Bulevar cara Lazara 1',
+    campusZone: 'kampus',
+    mapX: 695,
+    mapY: 605,
+    accentColor: '#14B8A6',
+  },
+  {
+    id: 'auns',
+    name: 'Akademija umetnosti',
+    shortName: 'Akademija',
+    latitude: 45.2562,
+    longitude: 19.8442,
+    address: 'Đure Jakšića 7',
+    campusZone: 'centar',
+    mapX: 540,
+    mapY: 135,
+    accentColor: '#EC4899',
+  },
+  {
+    id: 'fsfv',
+    name: 'Fakultet sporta i fizičkog vaspitanja',
+    shortName: 'DIF NS',
+    latitude: 45.2512,
+    longitude: 19.8434,
+    address: 'Lovćenska 16',
+    campusZone: 'centar',
+    mapX: 375,
+    mapY: 255,
+    accentColor: '#F97316',
+  },
+];
+
+export const NOVI_SAD_DEPARTMENTS: DepartmentInfo[] = [
+  // FTN
+  { id: 'ftn_siit', facultyId: 'ftn', name: 'Softversko inženjerstvo i informacione tehnologije', shortCode: 'SIIT' },
+  { id: 'ftn_ra', facultyId: 'ftn', name: 'Računarstvo i automatika', shortCode: 'RA' },
+  { id: 'ftn_meha', facultyId: 'ftn', name: 'Mehatronika, robotika i automatizacija', shortCode: 'MEHA' },
+  { id: 'ftn_arh', facultyId: 'ftn', name: 'Arhitektura i urbanizam', shortCode: 'ARH' },
+  { id: 'ftn_gradj', facultyId: 'ftn', name: 'Građevinarstvo', shortCode: 'GRAĐ' },
+  { id: 'ftn_iim', facultyId: 'ftn', name: 'Industrijsko inženjerstvo i menadžment', shortCode: 'IIM' },
+  // PMF
+  { id: 'pmf_inf', facultyId: 'pmf', name: 'Računarske nauke i informatika', shortCode: 'INF' },
+  { id: 'pmf_mat', facultyId: 'pmf', name: 'Matematika', shortCode: 'MAT' },
+  { id: 'pmf_fiz', facultyId: 'pmf', name: 'Fizika i astronomija', shortCode: 'FIZ' },
+  { id: 'pmf_hem', facultyId: 'pmf', name: 'Hemija i biohemija', shortCode: 'HEM' },
+  { id: 'pmf_geo', facultyId: 'pmf', name: 'Geografija, turizam i hotelijerstvo', shortCode: 'GEO' },
+  // MFNS
+  { id: 'mfns_med', facultyId: 'mfns', name: 'Integrisane studije medicine', shortCode: 'MED' },
+  { id: 'mfns_stom', facultyId: 'mfns', name: 'Stomatologija', shortCode: 'STOM' },
+  { id: 'mfns_farm', facultyId: 'mfns', name: 'Farmacija', shortCode: 'FARM' },
+  // PFNS
+  { id: 'pfns_opsti', facultyId: 'pfns', name: 'Opšti pravni smer', shortCode: 'PRAVO' },
+  { id: 'pfns_bezb', facultyId: 'pfns', name: 'Unutrašnji poslovi i bezbednost', shortCode: 'BEZB' },
+  // EFNS
+  { id: 'efns_pi', facultyId: 'efns', name: 'Poslovna informatika', shortCode: 'PI' },
+  { id: 'efns_fin', facultyId: 'efns', name: 'Finansije, bankarstvo i osiguranje', shortCode: 'FIN' },
+  { id: 'efns_mkt', facultyId: 'efns', name: 'Marketing i trgovina', shortCode: 'MKT' },
+  // FFNS
+  { id: 'ffns_psih', facultyId: 'ffns', name: 'Psihologija', shortCode: 'PSIH' },
+  { id: 'ffns_ang', facultyId: 'ffns', name: 'Engleski jezik i književnost', shortCode: 'ANG' },
+  { id: 'ffns_nov', facultyId: 'ffns', name: 'Žurnalistika i komunikologija', shortCode: 'ŽUR' },
+  // PF
+  { id: 'pf_agro', facultyId: 'pf', name: 'Agroekonomija', shortCode: 'AGRO' },
+  { id: 'pf_vet', facultyId: 'pf', name: 'Veterinarska medicina', shortCode: 'VET' },
+  // TFNS
+  { id: 'tfns_farm', facultyId: 'tfns', name: 'Farmaceutsko inženjerstvo', shortCode: 'FI' },
+  { id: 'tfns_preh', facultyId: 'tfns', name: 'Prehrambeno inženjerstvo', shortCode: 'PRE' },
+  // AUNS
+  { id: 'auns_av', facultyId: 'auns', name: 'Audio-vizuelni mediji i dizajn', shortCode: 'AVM' },
+  { id: 'auns_muz', facultyId: 'auns', name: 'Muzička umetnost', shortCode: 'MUZ' },
+  // FSFV
+  { id: 'fsfv_sport', facultyId: 'fsfv', name: 'Fizičko vaspitanje i sport', shortCode: 'SPORT' },
+  { id: 'fsfv_men', facultyId: 'fsfv', name: 'Sportski menadžment', shortCode: 'SMEN' },
+];
+
+export const STUDY_YEAR_LABELS: Record<StudyYear, string> = {
+  1: '1. godina',
+  2: '2. godina',
+  3: '3. godina',
+  4: '4. godina',
+  5: 'Master',
+};
+
+export function formatClanSubtitle(departmentName: string, studyYear: StudyYear): string {
+  return `${departmentName} – ${STUDY_YEAR_LABELS[studyYear]}`;
+}
+
+export function getDeterministicClanId(departmentId: string, studyYear: StudyYear): string {
+  return `${departmentId}_y${studyYear}`;
+}
+
+export function calculateBattlePoints(winnerYear: StudyYear, loserYear: StudyYear): number {
+  const baseByLoserYear: Record<StudyYear, number> = {
+    1: 100,
+    2: 120,
+    3: 140,
+    4: 160,
+    5: 180,
+  };
+  const base = baseByLoserYear[loserYear];
+  const underdogBonus = winnerYear < loserYear ? (loserYear - winnerYear) * 25 : 0;
+  return base + underdogBonus;
+}
+
+export const MINI_GAME_META: Record<
+  MiniGameType,
+  { title: string; subtitle: string; durationSec: number; maxPoints: number }
+> = {
+  slagalica: {
+    title: 'Slagalica',
+    subtitle: 'Najduža reč od 12 ponuđenih slova',
+    durationSec: 60,
+    maxPoints: 34,
+  },
+  moj_broj: {
+    title: 'Moj broj',
+    subtitle: 'Matematički izraz do ciljnog trocifrenog broja',
+    durationSec: 60,
+    maxPoints: 30,
+  },
+  spojnice: {
+    title: 'Spojnice',
+    subtitle: 'Poveži 8 parova pojmova bez greške',
+    durationSec: 60,
+    maxPoints: 32,
+  },
+  skocko: {
+    title: 'Skočko',
+    subtitle: 'Otkrij skrivenu kombinaciju 4 simbola u 6 redova',
+    durationSec: 75,
+    maxPoints: 30,
+  },
+  asocijacije: {
+    title: 'Asocijacije',
+    subtitle: 'Otvori polja u 4 kolone i pogodi konačno rešenje',
+    durationSec: 90,
+    maxPoints: 44,
+  },
+};
+
+export const AVATAR_GALLERY = [
+  {
+    id: 'coder_wolf',
+    name: 'Vuk sa Limana',
+    unlockLevel: 1,
+    imageUrl: '/src/assets/images/avatar_coder_wolf_1797104099024.jpg',
+  },
+  {
+    id: 'owl_scholar',
+    name: 'Sova Rektorata',
+    unlockLevel: 1,
+    imageUrl: '/src/assets/images/avatar_owl_scholar_1797104100021.jpg',
+  },
+  {
+    id: 'phoenix_med',
+    name: 'Feniks Kampusa',
+    unlockLevel: 2,
+    imageUrl: '/src/assets/images/avatar_phoenix_med_1797104098890.jpg',
+  },
+  {
+    id: 'knight_fort',
+    name: 'Vitez Tvrđave',
+    unlockLevel: 3,
+    imageUrl: '/src/assets/images/avatar_knight_fort_1797104099650.jpg',
+  },
+] as const;
+
+export const AVATAR_FRAMES = [
+  { id: 'iron', name: 'Kovani obruč', unlockLevel: 1, ringClass: 'ring-[#7C5D3E]' },
+  { id: 'amber_steel', name: 'Bronza kampusa', unlockLevel: 2, ringClass: 'ring-[#B47B2B]' },
+  { id: 'emerald_circuit', name: 'Lovorov venac', unlockLevel: 4, ringClass: 'ring-[#3E6B48]' },
+  { id: 'royal_gold', name: 'Kraljevsko zlato', unlockLevel: 6, ringClass: 'ring-[#D99B26]' },
+  { id: 'champion_crown', name: 'Šampion Faks Rata', unlockLevel: 1, ringClass: 'ring-[#9E2A2B] shadow-[0_0_16px_rgba(158,42,43,0.4)]' },
+] as const;
+
+export const AVATAR_BACKGROUNDS = [
+  { id: 'obsidian', name: 'Tamno mastilo', className: 'bg-[#2A1D12]' },
+  { id: 'danube_night', name: 'Dunavska plava', className: 'bg-gradient-to-br from-[#2B494E] via-[#3B666C] to-[#233D42]' },
+  { id: 'crimson_forge', name: 'Kraljevski vosak', className: 'bg-gradient-to-br from-[#521717] via-[#7C2323] to-[#3B1010]' },
+  { id: 'campus_emerald', name: 'Šumska hronika', className: 'bg-gradient-to-br from-[#243E2B] via-[#34583D] to-[#1D3022]' },
+] as const;
+
+export const DEFAULT_AVATAR_CONFIG: AvatarConfig = {
+  avatarId: 'coder_wolf',
+  frameId: 'iron',
+  bgId: 'obsidian',
+  badges: ['Brucoš Arene'],
+};
+
+export const DEFAULT_GAME_STATS: GameStatsMap = {
+  slagalica: { wins: 0, losses: 0, bestScore: 0, played: 0 },
+  moj_broj: { wins: 0, losses: 0, bestScore: 0, played: 0 },
+  spojnice: { wins: 0, losses: 0, bestScore: 0, played: 0 },
+  skocko: { wins: 0, losses: 0, bestScore: 0, played: 0 },
+  asocijacije: { wins: 0, losses: 0, bestScore: 0, played: 0 },
+};
+
+export const DEFAULT_CREST_CONFIG: CrestConfig = {
+  shield: 'classic',
+  primaryColor: '#450A0A',
+  secondaryColor: '#F59E0B',
+  borderColor: '#FBBF24',
+  pattern: 'chevron',
+  finish: 'metallic',
+  emblem: 'crown',
+};

@@ -1,0 +1,6 @@
+{
+  "name": "FaksWars — Novi Sad Klan Bitke & Faks Ratovi",
+  "description": "Studentska multiplayer arena za fakultete u Novom Sadu: teritorijalna mapa kampusa, klanovi po smeru i godini, custom editor grba i 5v5 bitke u 5 Slagalica mini-igara.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

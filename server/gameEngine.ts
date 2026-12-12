@@ -1,0 +1,750 @@
+import crypto from 'node:crypto';
+import type { MiniGameType } from '../shared/types.ts';
+import {
+  ASOCIJACIJE_SETS,
+  SERBIAN_DICTIONARY_RAW,
+  SPOJNICE_SETS,
+} from './serbianData.ts';
+
+const HMAC_SECRET =
+  process.env.GAME_HMAC_SECRET && process.env.GAME_HMAC_SECRET.length >= 16
+    ? process.env.GAME_HMAC_SECRET
+    : crypto.randomBytes(32).toString('hex');
+
+// ---------------------------------------------------------------------------
+// Serbian Latin Tokenization (supports digraphs lj, nj, dž + č, ć, š, đ, ž)
+// ---------------------------------------------------------------------------
+export function tokenizeSerbianWord(raw: string): string[] {
+  const lower = raw.trim().toLowerCase();
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < lower.length) {
+    const two = lower.slice(i, i + 2);
+    if (two === 'lj' || two === 'nj' || two === 'dž') {
+      tokens.push(two);
+      i += 2;
+    } else {
+      const ch = lower[i];
+      if (/[a-zčćšđž]/.test(ch)) {
+        tokens.push(ch);
+      } else {
+        return []; // Invalid character
+      }
+      i += 1;
+    }
+  }
+  return tokens;
+}
+
+export function normalizeAsciiSerbian(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/č/g, 'c')
+    .replace(/ć/g, 'c')
+    .replace(/š/g, 's')
+    .replace(/đ/g, 'dj')
+    .replace(/ž/g, 'z');
+}
+
+interface DictEntry {
+  word: string;
+  tokens: string[];
+  ascii: string;
+}
+
+const DICTIONARY_ENTRIES: DictEntry[] = Array.from(
+  new Set(SERBIAN_DICTIONARY_RAW.map((w) => w.trim().toLowerCase())),
+)
+  .map((word) => ({
+    word,
+    tokens: tokenizeSerbianWord(word),
+    ascii: normalizeAsciiSerbian(word),
+  }))
+  .filter((e) => e.tokens.length >= 3 && e.tokens.length <= 12);
+
+const DICT_WORD_SET = new Set(DICTIONARY_ENTRIES.map((e) => e.word));
+const DICT_ASCII_MAP = new Map<string, string>();
+for (const entry of DICTIONARY_ENTRIES) {
+  if (!DICT_ASCII_MAP.has(entry.ascii)) {
+    DICT_ASCII_MAP.set(entry.ascii, entry.word);
+  }
+}
+
+// Deterministic PRNG from string seed
+function mulberry32(seedStr: string): () => number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  let a = h >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffleWithRng<T>(arr: T[], rng: () => number): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function canFormFromRack(wordTokens: string[], rack: string[]): boolean {
+  if (wordTokens.length === 0 || wordTokens.length > rack.length) return false;
+  const counts = new Map<string, number>();
+  for (const t of rack) {
+    counts.set(t, (counts.get(t) ?? 0) + 1);
+  }
+  for (const wt of wordTokens) {
+    const cur = counts.get(wt) ?? 0;
+    if (cur <= 0) return false;
+    counts.set(wt, cur - 1);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 1. SLAGALICA (Najduža reč)
+// ---------------------------------------------------------------------------
+const VOWELS = ['a', 'e', 'i', 'o', 'u'];
+const CONSONANTS = ['r', 's', 't', 'n', 'k', 'l', 'm', 'p', 'v', 'd', 'j', 'b', 'g', 'z', 'č', 'š', 'lj', 'nj'];
+
+export function generateSlagalicaSeed(seedId: string) {
+  const rng = mulberry32(`slagalica:${seedId}`);
+  const longWords = DICTIONARY_ENTRIES.filter((e) => e.tokens.length >= 8 && e.tokens.length <= 12);
+  const anchor = longWords[Math.floor(rng() * longWords.length)];
+  const rack = [...anchor.tokens];
+
+  while (rack.length < 12) {
+    const vowelCount = rack.filter((t) => VOWELS.includes(t)).length;
+    const pool = vowelCount < 4 ? VOWELS : CONSONANTS;
+    rack.push(pool[Math.floor(rng() * pool.length)]);
+  }
+
+  const letters = shuffleWithRng(rack, rng);
+  let bestWord = anchor.word;
+  let maxTileLength = anchor.tokens.length;
+
+  for (const entry of DICTIONARY_ENTRIES) {
+    if (entry.tokens.length > maxTileLength && canFormFromRack(entry.tokens, letters)) {
+      maxTileLength = entry.tokens.length;
+      bestWord = entry.word;
+    }
+  }
+
+  return {
+    letters,
+    maxTileLength,
+    bestWord,
+  };
+}
+
+export function validateSlagalicaWord(
+  letters: string[],
+  submittedWord: string,
+  maxTileLength: number,
+  bestWord: string,
+) {
+  const clean = submittedWord.trim().toLowerCase();
+  const tokens = tokenizeSerbianWord(clean);
+
+  if (tokens.length < 3) {
+    return {
+      valid: false,
+      points: 0,
+      reason: 'Reč mora imati najmanje 3 slova.',
+      bestWord,
+    };
+  }
+
+  if (!canFormFromRack(tokens, letters)) {
+    return {
+      valid: false,
+      points: 0,
+      reason: 'Reč koristi slova koja nisu u ponuđenom nizu.',
+      bestWord,
+    };
+  }
+
+  const normalized = normalizeAsciiSerbian(clean);
+  const existsInDict = DICT_WORD_SET.has(clean) || DICT_ASCII_MAP.has(normalized);
+  if (!existsInDict) {
+    return {
+      valid: false,
+      points: 0,
+      reason: 'Reč nije pronađena u rečniku srpskog jezika.',
+      bestWord,
+    };
+  }
+
+  const basePoints = tokens.length * 2;
+  const maxBonus = tokens.length >= maxTileLength ? 10 : 0;
+  return {
+    valid: true,
+    points: basePoints + maxBonus,
+    letterCount: tokens.length,
+    maxBonus,
+    bestWord,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. MOJ BROJ (Safe Math Parser — NO eval())
+// ---------------------------------------------------------------------------
+const MEDIUM_NUMBERS = [10, 15, 20];
+const LARGE_NUMBERS = [25, 50, 75, 100];
+
+export function generateMojBrojSeed(seedId: string) {
+  const rng = mulberry32(`moj_broj:${seedId}`);
+  const singles = Array.from({ length: 4 }, () => Math.floor(rng() * 9) + 1);
+  const medium = MEDIUM_NUMBERS[Math.floor(rng() * MEDIUM_NUMBERS.length)];
+  const large = LARGE_NUMBERS[Math.floor(rng() * LARGE_NUMBERS.length)];
+  const numbers = [...singles, medium, large];
+
+  // Construct a reachable 3-digit target via random valid ops, or fallback to 100..999
+  let target = Math.floor(rng() * 899) + 100;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const picked = shuffleWithRng(numbers, rng);
+    const candidate =
+      picked[5] * (picked[0] + picked[1]) + (picked[2] * picked[3] - picked[4]);
+    if (candidate >= 100 && candidate <= 999) {
+      target = candidate;
+      break;
+    }
+  }
+
+  return {
+    target,
+    numbers,
+  };
+}
+
+type Token =
+  | { type: 'num'; value: number }
+  | { type: 'op'; value: '+' | '-' | '*' | '/' }
+  | { type: 'lparen' }
+  | { type: 'rparen' };
+
+function tokenizeMath(expr: string): Token[] {
+  const tokens: Token[] = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      let numStr = '';
+      while (i < expr.length && expr[i] >= '0' && expr[i] <= '9') {
+        numStr += expr[i];
+        i++;
+      }
+      tokens.push({ type: 'num', value: Number(numStr) });
+      continue;
+    }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      tokens.push({ type: 'op', value: ch });
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      tokens.push({ type: 'lparen' });
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      tokens.push({ type: 'rparen' });
+      i++;
+      continue;
+    }
+    throw new Error(`Nedozvoljen karakter u izrazu: "${ch}"`);
+  }
+  return tokens;
+}
+
+export function evaluateMojBrojExpression(
+  expression: string,
+  allowedNumbers: number[],
+  target: number,
+): {
+  valid: boolean;
+  result?: number;
+  diff?: number;
+  points: number;
+  reason?: string;
+} {
+  const trimmed = expression.trim();
+  if (!trimmed) {
+    return { valid: false, points: 0, reason: 'Nije unet izraz.' };
+  }
+  if (trimmed.length > 80) {
+    return { valid: false, points: 0, reason: 'Izraz je predugačak.' };
+  }
+
+  let tokens: Token[];
+  try {
+    tokens = tokenizeMath(trimmed);
+  } catch (err) {
+    return {
+      valid: false,
+      points: 0,
+      reason: err instanceof Error ? err.message : 'Neispravan izraz.',
+    };
+  }
+
+  // Verify each number used comes from allowedNumbers at most once
+  const available = new Map<number, number>();
+  for (const n of allowedNumbers) {
+    available.set(n, (available.get(n) ?? 0) + 1);
+  }
+  let usedCount = 0;
+  for (const tok of tokens) {
+    if (tok.type === 'num') {
+      const rem = available.get(tok.value) ?? 0;
+      if (rem <= 0) {
+        return {
+          valid: false,
+          points: 0,
+          reason: `Broj ${tok.value} nije dostupan ili je iskorišćen više puta.`,
+        };
+      }
+      available.set(tok.value, rem - 1);
+      usedCount++;
+    }
+  }
+  if (usedCount === 0) {
+    return { valid: false, points: 0, reason: 'Izraz mora sadržati bar jedan ponuđeni broj.' };
+  }
+
+  // Recursive descent parser with strict integer division check
+  let pos = 0;
+  function peek(): Token | undefined {
+    return tokens[pos];
+  }
+  function consume(): Token {
+    return tokens[pos++];
+  }
+
+  function parseExpression(): number {
+    let left = parseTerm();
+    while (true) {
+      const t = peek();
+      if (t && t.type === 'op' && (t.value === '+' || t.value === '-')) {
+        consume();
+        const right = parseTerm();
+        left = t.value === '+' ? left + right : left - right;
+        if (!Number.isSafeInteger(left)) {
+          throw new Error('Međurezultat prelazi dozvoljeni opseg.');
+        }
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  function parseTerm(): number {
+    let left = parseFactor();
+    while (true) {
+      const t = peek();
+      if (t && t.type === 'op' && (t.value === '*' || t.value === '/')) {
+        consume();
+        const right = parseFactor();
+        if (t.value === '*') {
+          left = left * right;
+        } else {
+          if (right === 0) {
+            throw new Error('Deljenje nulom nije dozvoljeno.');
+          }
+          if (left % right !== 0) {
+            throw new Error('Razlomci u međurezultatima nisu dozvoljeni.');
+          }
+          left = left / right;
+        }
+        if (!Number.isSafeInteger(left)) {
+          throw new Error('Međurezultat prelazi dozvoljeni opseg.');
+        }
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  function parseFactor(): number {
+    const t = peek();
+    if (!t) throw new Error('Neočekivan kraj izraza.');
+    if (t.type === 'num') {
+      consume();
+      return t.value;
+    }
+    if (t.type === 'lparen') {
+      consume();
+      const val = parseExpression();
+      const closing = peek();
+      if (!closing || closing.type !== 'rparen') {
+        throw new Error('Nedostaje zatvorena zagrada.');
+      }
+      consume();
+      return val;
+    }
+    throw new Error('Neispravna sintaksa izraza (npr. dva operatora zaredom).');
+  }
+
+  let computed: number;
+  try {
+    computed = parseExpression();
+    if (pos !== tokens.length) {
+      throw new Error('Višak karaktera u izrazu.');
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      points: 0,
+      reason: err instanceof Error ? err.message : 'Neispravan izraz.',
+    };
+  }
+
+  const diff = Math.abs(target - computed);
+  let points = 0;
+  if (diff === 0) points = 30;
+  else if (diff === 1) points = 20;
+  else if (diff <= 5) points = 15;
+  else if (diff <= 10) points = 10;
+
+  return {
+    valid: true,
+    result: computed,
+    diff,
+    points,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. SPOJNICE
+// ---------------------------------------------------------------------------
+export function generateSpojniceSeed(seedId: string) {
+  const rng = mulberry32(`spojnice:${seedId}`);
+  const set = SPOJNICE_SETS[Math.floor(rng() * SPOJNICE_SETS.length)];
+  const leftItems = set.pairs.map((p, idx) => ({ id: idx, text: p.left }));
+  const rightItems = shuffleWithRng(
+    set.pairs.map((p, idx) => ({ id: idx, text: p.right })),
+    rng,
+  );
+  return {
+    setId: set.id,
+    title: set.title,
+    category: set.category,
+    leftItems: leftItems.map((l) => l.text),
+    rightItems: rightItems.map((r) => r.text),
+  };
+}
+
+export function gradeSpojniceMatches(
+  setId: string,
+  attempts: Array<{ leftText: string; rightText: string }>,
+) {
+  const set = SPOJNICE_SETS.find((s) => s.id === setId);
+  if (!set) {
+    return { points: 0, correctCount: 0, results: [] };
+  }
+  const pairMap = new Map(set.pairs.map((p) => [p.left, p.right]));
+  const seenLeft = new Set<string>();
+  const results = [];
+  let correctCount = 0;
+
+  for (const att of attempts.slice(0, 8)) {
+    if (seenLeft.has(att.leftText)) continue;
+    seenLeft.add(att.leftText);
+    const expectedRight = pairMap.get(att.leftText);
+    const isCorrect = expectedRight !== undefined && expectedRight === att.rightText;
+    if (isCorrect) correctCount++;
+    results.push({
+      leftText: att.leftText,
+      rightText: att.rightText,
+      expectedRight: expectedRight ?? '',
+      correct: isCorrect,
+    });
+  }
+
+  return {
+    points: correctCount * 4,
+    correctCount,
+    results,
+    allPairs: set.pairs,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. SKOČKO (HMAC-signed server secret)
+// ---------------------------------------------------------------------------
+export const SKOCKO_SYMBOLS = ['skocko', 'tref', 'pik', 'herc', 'karo', 'zvezda'] as const;
+export type SkockoSymbol = (typeof SKOCKO_SYMBOLS)[number];
+
+function signPayload(payload: object): string {
+  const json = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', HMAC_SECRET).update(json).digest('base64url');
+  return `${json}.${sig}`;
+}
+
+function verifyPayload<T>(token: string): T | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [json, sig] = parts;
+  const expected = crypto.createHmac('sha256', HMAC_SECRET).update(json).digest('base64url');
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  try {
+    return JSON.parse(Buffer.from(json, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function generateSkockoSession(seedId: string) {
+  const rng = mulberry32(`skocko:${seedId}`);
+  const secret: SkockoSymbol[] = Array.from(
+    { length: 4 },
+    () => SKOCKO_SYMBOLS[Math.floor(rng() * SKOCKO_SYMBOLS.length)],
+  );
+  const startedAt = Date.now();
+  const sessionToken = signPayload({
+    game: 'skocko',
+    seedId,
+    secret,
+    startedAt,
+  });
+  return {
+    sessionToken,
+    symbols: [...SKOCKO_SYMBOLS],
+    startedAt,
+  };
+}
+
+export function evaluateSkockoGuess(
+  sessionToken: string,
+  guess: SkockoSymbol[],
+  attemptNumber: number,
+) {
+  const decoded = verifyPayload<{
+    game: string;
+    secret: SkockoSymbol[];
+    startedAt: number;
+  }>(sessionToken);
+
+  if (!decoded || decoded.game !== 'skocko') {
+    throw new Error('Nevažeći Skočko session token.');
+  }
+  if (!Array.isArray(guess) || guess.length !== 4) {
+    throw new Error('Kombinacija mora imati tačno 4 simbola.');
+  }
+  for (const s of guess) {
+    if (!SKOCKO_SYMBOLS.includes(s)) {
+      throw new Error('Nepoznat simbol u kombinaciji.');
+    }
+  }
+
+  const secret = decoded.secret;
+  let exact = 0;
+  const secretRem: (SkockoSymbol | null)[] = [...secret];
+  const guessRem: (SkockoSymbol | null)[] = [...guess];
+
+  for (let i = 0; i < 4; i++) {
+    if (guessRem[i] === secretRem[i]) {
+      exact++;
+      secretRem[i] = null;
+      guessRem[i] = null;
+    }
+  }
+
+  let misplaced = 0;
+  for (let i = 0; i < 4; i++) {
+    const g = guessRem[i];
+    if (!g) continue;
+    const foundIdx = secretRem.indexOf(g);
+    if (foundIdx !== -1) {
+      misplaced++;
+      secretRem[foundIdx] = null;
+    }
+  }
+
+  const won = exact === 4;
+  const finished = won || attemptNumber >= 6;
+  let points = 0;
+  if (won) {
+    if (attemptNumber <= 2) points = 30;
+    else if (attemptNumber === 3) points = 25;
+    else if (attemptNumber === 4) points = 20;
+    else if (attemptNumber === 5) points = 15;
+    else points = 10;
+  }
+
+  return {
+    exact,
+    misplaced,
+    won,
+    finished,
+    points,
+    timeMs: Date.now() - decoded.startedAt,
+    solution: finished ? secret : undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. ASOCIJACIJE
+// ---------------------------------------------------------------------------
+function normalizeGuess(text: string): string {
+  return normalizeAsciiSerbian(text).replace(/[^a-z0-9]/g, '');
+}
+
+export function generateAsocijacijeSeed(seedId: string) {
+  const rng = mulberry32(`asocijacije:${seedId}`);
+  const set = ASOCIJACIJE_SETS[Math.floor(rng() * ASOCIJACIJE_SETS.length)];
+  return {
+    setId: set.id,
+    title: set.title,
+    // Clues are revealed on demand via server endpoint, never sent upfront
+    columnKeys: ['A', 'B', 'V', 'G'] as const,
+  };
+}
+
+export function getAsocijacijeClue(setId: string, col: 'A' | 'B' | 'V' | 'G', rowIdx: number) {
+  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+  if (!set) throw new Error('Nepoznata Asocijacija.');
+  if (rowIdx < 0 || rowIdx > 3) throw new Error('Nevažeće polje.');
+  return set.columns[col].clues[rowIdx];
+}
+
+export function checkAsocijacijeGuess(
+  setId: string,
+  target: 'A' | 'B' | 'V' | 'G' | 'FINAL',
+  guess: string,
+) {
+  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+  if (!set) throw new Error('Nepoznata Asocijacija.');
+  const norm = normalizeGuess(guess);
+  if (!norm) return { correct: false };
+
+  if (target === 'FINAL') {
+    const matched = set.finalAnswers.some((ans) => normalizeGuess(ans) === norm);
+    return {
+      correct: matched,
+      canonicalAnswer: matched ? set.finalAnswers[0] : undefined,
+      fullSolution: matched
+        ? {
+            A: set.columns.A.answers[0],
+            B: set.columns.B.answers[0],
+            V: set.columns.V.answers[0],
+            G: set.columns.G.answers[0],
+            FINAL: set.finalAnswers[0],
+            clues: {
+              A: set.columns.A.clues,
+              B: set.columns.B.clues,
+              V: set.columns.V.clues,
+              G: set.columns.G.clues,
+            },
+          }
+        : undefined,
+    };
+  }
+
+  const colObj = set.columns[target];
+  const matched = colObj.answers.some((ans) => normalizeGuess(ans) === norm);
+  return {
+    correct: matched,
+    canonicalAnswer: matched ? colObj.answers[0] : undefined,
+  };
+}
+
+export function getAsocijacijeRevealAll(setId: string) {
+  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+  if (!set) throw new Error('Nepoznata Asocijacija.');
+  return {
+    A: set.columns.A.answers[0],
+    B: set.columns.B.answers[0],
+    V: set.columns.V.answers[0],
+    G: set.columns.G.answers[0],
+    FINAL: set.finalAnswers[0],
+    clues: {
+      A: set.columns.A.clues,
+      B: set.columns.B.clues,
+      V: set.columns.V.clues,
+      G: set.columns.G.clues,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified Battle Board Seed Generator
+// ---------------------------------------------------------------------------
+export function generateBattleBoardsSeed(battleId: string): Array<{
+  boardNumber: number;
+  gameType: MiniGameType;
+  gameSeed: Record<string, unknown>;
+}> {
+  const rng = mulberry32(`battle:${battleId}`);
+  const allGames: MiniGameType[] = ['slagalica', 'moj_broj', 'spojnice', 'skocko', 'asocijacije'];
+  const assigned = shuffleWithRng(allGames, rng);
+
+  return assigned.map((gameType, idx) => {
+    const boardNumber = idx + 1;
+    const seedKey = `${battleId}_b${boardNumber}`;
+    if (gameType === 'slagalica') {
+      const s = generateSlagalicaSeed(seedKey);
+      return {
+        boardNumber,
+        gameType,
+        gameSeed: { seedKey, letters: s.letters, maxTileLength: s.maxTileLength },
+      };
+    }
+    if (gameType === 'moj_broj') {
+      const s = generateMojBrojSeed(seedKey);
+      return {
+        boardNumber,
+        gameType,
+        gameSeed: { seedKey, target: s.target, numbers: s.numbers },
+      };
+    }
+    if (gameType === 'spojnice') {
+      const s = generateSpojniceSeed(seedKey);
+      return {
+        boardNumber,
+        gameType,
+        gameSeed: { seedKey, ...s },
+      };
+    }
+    if (gameType === 'skocko') {
+      return {
+        boardNumber,
+        gameType,
+        gameSeed: { seedKey },
+      };
+    }
+    const s = generateAsocijacijeSeed(seedKey);
+    return {
+      boardNumber,
+      gameType,
+      gameSeed: { seedKey, ...s },
+    };
+  });
+}
+
+export function signResultReceipt(payload: {
+  uid: string;
+  gameType: MiniGameType;
+  seedKey: string;
+  points: number;
+  timeMs: number;
+}) {
+  return signPayload({ ...payload, issuedAt: Date.now() });
+}

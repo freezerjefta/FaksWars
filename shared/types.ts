@@ -1,0 +1,204 @@
+export type StudyYear = 1 | 2 | 3 | 4 | 5;
+
+export type MiniGameType = 'slagalica' | 'moj_broj' | 'spojnice' | 'skocko' | 'asocijacije';
+
+export type ShieldShape = 'classic' | 'hexagon' | 'round' | 'cyber';
+export type CrestPattern = 'solid' | 'vertical' | 'diagonal' | 'checker' | 'chevron' | 'cross' | 'lightning' | 'rings' | 'halves';
+export type CrestFinish = 'matte' | 'metallic' | 'carbon' | 'marble' | 'gradient' | 'brushed';
+export type CrestEmblem = 'code' | 'atom' | 'book' | 'crown' | 'wolf' | 'owl' | 'compass' | 'bolt' | 'swords' | 'shield_star' | 'flask' | 'flame';
+
+export interface CrestConfig {
+  shield: ShieldShape;
+  primaryColor: string;
+  secondaryColor: string;
+  borderColor: string;
+  pattern: CrestPattern;
+  finish: CrestFinish;
+  emblem: CrestEmblem;
+}
+
+export interface AvatarConfig {
+  avatarId: string;
+  customDataUrl?: string;
+  frameId: 'iron' | 'amber_steel' | 'emerald_circuit' | 'royal_gold' | 'champion_crown';
+  bgId: 'obsidian' | 'danube_night' | 'crimson_forge' | 'campus_emerald';
+  badges: string[];
+}
+
+export interface GameStatEntry {
+  wins: number;
+  losses: number;
+  bestScore: number;
+  played: number;
+}
+
+export type GameStatsMap = Record<MiniGameType, GameStatEntry>;
+
+export interface UserProfilePublic {
+  uid: string;
+  username: string;
+  usernameLower: string;
+  facultyId: string;
+  departmentId: string;
+  studyYear: StudyYear;
+  clanId: string;
+  semesterLockedUntil: string;
+  level: number;
+  xp: number;
+  streakDays: number;
+  lastActiveDate: string;
+  avatarConfig: AvatarConfig;
+  gameStats: GameStatsMap;
+  achievements: string[];
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface FacultyInfo {
+  id: string;
+  name: string;
+  shortName: string;
+  latitude: number;
+  longitude: number;
+  address: string;
+  campusZone: 'kampus' | 'centar' | 'bolnica';
+  mapX: number; // Normalized 0-1000 SVG coordinate for Novi Sad tactical map
+  mapY: number; // Normalized 0-620 SVG coordinate for Novi Sad tactical map
+  accentColor: string;
+}
+
+export interface DepartmentInfo {
+  id: string;
+  facultyId: string;
+  name: string;
+  shortCode: string;
+}
+
+export interface FacultyFirestoreState {
+  id: string;
+  name: string;
+  shortName: string;
+  latitude: number;
+  longitude: number;
+  address: string;
+  topClanId?: string;
+  topClanName?: string;
+  currentCrownUntil?: string;
+  totalPoints: number;
+}
+
+export interface ClanDoc {
+  id: string;
+  facultyId: string;
+  departmentId: string;
+  departmentName: string;
+  studyYear: StudyYear;
+  name: string;
+  crestConfig: CrestConfig;
+  points: number;
+  wins: number;
+  losses: number;
+  memberCount: number;
+  captainId: string;
+  isStarterRival: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ClanMemberDoc {
+  uid: string;
+  username: string;
+  role: 'captain' | 'member';
+  level: number;
+  avatarConfig: AvatarConfig;
+  joinedAt?: unknown;
+}
+
+export interface FriendshipDoc {
+  id: string;
+  requesterId: string;
+  addresseeId: string;
+  participants: string[];
+  status: 'pending' | 'accepted';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BattleLineupSlot {
+  boardNumber: number;
+  uid: string;
+  username: string;
+}
+
+export interface ClanBattleDoc {
+  id: string;
+  facultyId: string;
+  challengerClanId: string;
+  defenderClanId: string;
+  challengerClanName: string;
+  defenderClanName: string;
+  challengerSubtitle: string;
+  defenderSubtitle: string;
+  challengerYear: StudyYear;
+  defenderYear: StudyYear;
+  challengerCaptainId: string;
+  defenderCaptainId: string;
+  participantUids: string[];
+  challengerLineup: BattleLineupSlot[];
+  defenderLineup: BattleLineupSlot[];
+  status: 'pending_accept' | 'active' | 'completed' | 'expired';
+  challengerScore: number;
+  defenderScore: number;
+  winnerClanId: string;
+  pointsAwarded: number;
+  isPlayoff: boolean;
+  isRivalSimulation: boolean;
+  expiresAt: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BattleBoardDoc {
+  boardNumber: number;
+  gameType: MiniGameType;
+  gameSeed: Record<string, unknown>;
+  challengerUserId: string;
+  challengerUsername: string;
+  defenderUserId: string;
+  defenderUsername: string;
+  challengerPoints: number;
+  challengerTimeMs: number;
+  defenderPoints: number;
+  defenderTimeMs: number;
+  winnerSide: 'pending' | 'challenger' | 'defender';
+  status: 'pending' | 'challenger_done' | 'defender_done' | 'resolved';
+  updatedAt?: unknown;
+}
+
+export interface PlayoffMatchEntry {
+  matchId: string;
+  round: 'quarterfinal' | 'semifinal' | 'final';
+  windowLabel: string;
+  slotLabel: string;
+  clanAId: string;
+  clanAName: string;
+  clanAFaculty: string;
+  clanBId: string;
+  clanBName: string;
+  clanBFaculty: string;
+  scoreA: number;
+  scoreB: number;
+  winnerClanId: string;
+  status: 'scheduled' | 'live' | 'completed';
+}
+
+export interface PlayoffTournamentDoc {
+  id: string;
+  weekLabel: string;
+  status: 'upcoming' | 'quarterfinals' | 'semifinals' | 'finals' | 'completed';
+  championClanId: string;
+  championClanName: string;
+  championFacultyId: string;
+  matches: PlayoffMatchEntry[];
+  updatedAt?: unknown;
+}

@@ -1,0 +1,235 @@
+{
+  "entities": {
+    "Faculty": {
+      "title": "Faculty",
+      "description": "University of Novi Sad faculty location and crown status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 140 },
+        "shortName": { "type": "string", "maxLength": 32 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "address": { "type": "string", "maxLength": 180 },
+        "topClanId": { "type": "string", "maxLength": 128 },
+        "topClanName": { "type": "string", "maxLength": 80 },
+        "currentCrownUntil": { "type": "string", "format": "date-time" },
+        "totalPoints": { "type": "integer" }
+      },
+      "required": ["id", "name", "shortName", "latitude", "longitude", "address", "totalPoints"]
+    },
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public student gamer profile without PII",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_čćšđžČĆŠĐŽ]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "facultyId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "departmentId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studyYear": { "type": "integer" },
+        "clanId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "semesterLockedUntil": { "type": "string", "format": "date-time" },
+        "level": { "type": "integer" },
+        "xp": { "type": "integer" },
+        "streakDays": { "type": "integer" },
+        "lastActiveDate": { "type": "string", "maxLength": 20 },
+        "avatarConfig": { "type": "object" },
+        "gameStats": { "type": "object" },
+        "achievements": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "usernameLower", "facultyId", "departmentId", "studyYear", "clanId", "semesterLockedUntil", "level", "xp", "streakDays", "lastActiveDate", "avatarConfig", "gameStats", "achievements", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private student account metadata containing PII (email)",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Unique username reservation mapping",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "Clan": {
+      "title": "Clan",
+      "description": "Unique clan per department and study year",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "facultyId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "departmentId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "departmentName": { "type": "string", "maxLength": 140 },
+        "studyYear": { "type": "integer" },
+        "name": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "crestConfig": { "type": "object" },
+        "points": { "type": "integer" },
+        "wins": { "type": "integer" },
+        "losses": { "type": "integer" },
+        "memberCount": { "type": "integer" },
+        "captainId": { "type": "string", "maxLength": 128 },
+        "isStarterRival": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "facultyId", "departmentId", "departmentName", "studyYear", "name", "crestConfig", "points", "wins", "losses", "memberCount", "captainId", "isStarterRival", "createdAt", "updatedAt"]
+    },
+    "ClanMember": {
+      "title": "ClanMember",
+      "description": "Member entry inside a clan roster subcollection",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 24 },
+        "role": { "type": "string", "enum": ["captain", "member"] },
+        "level": { "type": "integer" },
+        "avatarConfig": { "type": "object" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "role", "level", "avatarConfig", "joinedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Friend request or accepted friendship between two students",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requesterId": { "type": "string", "maxLength": 128 },
+        "addresseeId": { "type": "string", "maxLength": 128 },
+        "participants": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "accepted"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "requesterId", "addresseeId", "participants", "status", "createdAt", "updatedAt"]
+    },
+    "ClanBattle": {
+      "title": "ClanBattle",
+      "description": "Asynchronous 5v5 Best-of-5 clan battle within the same faculty",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "facultyId": { "type": "string", "maxLength": 64 },
+        "challengerClanId": { "type": "string", "maxLength": 128 },
+        "defenderClanId": { "type": "string", "maxLength": 128 },
+        "challengerClanName": { "type": "string", "maxLength": 64 },
+        "defenderClanName": { "type": "string", "maxLength": 64 },
+        "challengerSubtitle": { "type": "string", "maxLength": 160 },
+        "defenderSubtitle": { "type": "string", "maxLength": 160 },
+        "challengerYear": { "type": "integer" },
+        "defenderYear": { "type": "integer" },
+        "challengerCaptainId": { "type": "string", "maxLength": 128 },
+        "defenderCaptainId": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "challengerLineup": { "type": "array" },
+        "defenderLineup": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending_accept", "active", "completed", "expired"] },
+        "challengerScore": { "type": "integer" },
+        "defenderScore": { "type": "integer" },
+        "winnerClanId": { "type": "string", "maxLength": 128 },
+        "pointsAwarded": { "type": "integer" },
+        "isPlayoff": { "type": "boolean" },
+        "isRivalSimulation": { "type": "boolean" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "facultyId", "challengerClanId", "defenderClanId", "challengerClanName", "defenderClanName", "challengerSubtitle", "defenderSubtitle", "challengerYear", "defenderYear", "challengerCaptainId", "defenderCaptainId", "participantUids", "challengerLineup", "defenderLineup", "status", "challengerScore", "defenderScore", "winnerClanId", "pointsAwarded", "isPlayoff", "isRivalSimulation", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "BattleBoard": {
+      "title": "BattleBoard",
+      "description": "Individual 1v1 board inside a 5v5 clan battle",
+      "type": "object",
+      "properties": {
+        "boardNumber": { "type": "integer" },
+        "gameType": { "type": "string", "enum": ["slagalica", "moj_broj", "spojnice", "skocko", "asocijacije"] },
+        "gameSeed": { "type": "object" },
+        "challengerUserId": { "type": "string", "maxLength": 128 },
+        "challengerUsername": { "type": "string", "maxLength": 32 },
+        "defenderUserId": { "type": "string", "maxLength": 128 },
+        "defenderUsername": { "type": "string", "maxLength": 32 },
+        "challengerPoints": { "type": "integer" },
+        "challengerTimeMs": { "type": "integer" },
+        "defenderPoints": { "type": "integer" },
+        "defenderTimeMs": { "type": "integer" },
+        "winnerSide": { "type": "string", "enum": ["pending", "challenger", "defender"] },
+        "status": { "type": "string", "enum": ["pending", "challenger_done", "defender_done", "resolved"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["boardNumber", "gameType", "gameSeed", "challengerUserId", "challengerUsername", "defenderUserId", "defenderUsername", "challengerPoints", "challengerTimeMs", "defenderPoints", "defenderTimeMs", "winnerSide", "status", "updatedAt"]
+    },
+    "PlayoffTournament": {
+      "title": "PlayoffTournament",
+      "description": "Saturday Novi Sad Faks Ratovi knockout tournament",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "weekLabel": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["upcoming", "quarterfinals", "semifinals", "finals", "completed"] },
+        "championClanId": { "type": "string", "maxLength": 128 },
+        "championClanName": { "type": "string", "maxLength": 64 },
+        "championFacultyId": { "type": "string", "maxLength": 64 },
+        "matches": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "weekLabel", "status", "championClanId", "championClanName", "championFacultyId", "matches", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/faculties/{facultyId}": {
+      "schema": { "$ref": "#/entities/Faculty" },
+      "description": "Novi Sad faculties with coordinates and crown holder"
+    },
+    "/users_public/{uid}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Public student profile without PII"
+    },
+    "/users_private/{uid}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Private student email and account info"
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Unique username reservation index"
+    },
+    "/clans/{clanId}": {
+      "schema": { "$ref": "#/entities/Clan" },
+      "description": "Clans keyed strictly by departmentId_yStudyYear"
+    },
+    "/clans/{clanId}/members/{uid}": {
+      "schema": { "$ref": "#/entities/ClanMember" },
+      "description": "Roster of students belonging to the clan"
+    },
+    "/friendships/{friendshipId}": {
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Student friend connections"
+    },
+    "/clan_battles/{battleId}": {
+      "schema": { "$ref": "#/entities/ClanBattle" },
+      "description": "5v5 asynchronous clan battles"
+    },
+    "/clan_battles/{battleId}/boards/{boardNumber}": {
+      "schema": { "$ref": "#/entities/BattleBoard" },
+      "description": "Individual boards 1-5 inside a clan battle"
+    },
+    "/playoff_tournaments/{tournamentId}": {
+      "schema": { "$ref": "#/entities/PlayoffTournament" },
+      "description": "Saturday Faks Ratovi knockout tournament state"
+    }
+  }
+}

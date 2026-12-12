@@ -1,0 +1,373 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { Gamepad2, LogIn, LogOut, Map as MapIcon, Swords, Trophy, User as UserIcon } from 'lucide-react';
+import { auth } from './firebase';
+import { NOVI_SAD_FACULTIES } from '../shared/noviSadData';
+import type {
+  AvatarConfig,
+  ClanBattleDoc,
+  ClanDoc,
+  CrestConfig,
+  FacultyFirestoreState,
+  FriendshipDoc,
+  MiniGameType,
+  PlayoffTournamentDoc,
+  StudyYear,
+  UserProfilePublic,
+} from '../shared/types';
+import {
+  completeStudentOnboarding,
+  ensureStarterWorldSeeded,
+  fetchAllClans,
+  fetchAllFaculties,
+  fetchFacultyBattles,
+  fetchMyFriendships,
+  fetchOrBuildPlayoffTournament,
+  getUserProfile,
+  updateClanIdentity,
+  updateUserAvatarAndProgress,
+} from './services/firestoreService';
+import { ClanBattlesAndPlayoffView } from './components/ClanBattlesAndPlayoffView';
+import { CrestBuilderModal } from './components/CrestBuilderModal';
+import { LeaderboardsView } from './components/LeaderboardsView';
+import { NoviSadMap } from './components/NoviSadMap';
+import { OnboardingModal } from './components/OnboardingModal';
+import { PracticeArenaView } from './components/PracticeArenaView';
+import { ProfileAndFriendsView } from './components/ProfileAndFriendsView';
+
+type TabKey = 'map' | 'battles' | 'practice' | 'leaderboards' | 'profile';
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfilePublic | null>(null);
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<TabKey>('map');
+  const [selectedFacultyId, setSelectedFacultyId] = useState<string>(NOVI_SAD_FACULTIES[0].id);
+
+  const [clans, setClans] = useState<ClanDoc[]>([]);
+  const [facultyStates, setFacultyStates] = useState<FacultyFirestoreState[]>([]);
+  const [battles, setBattles] = useState<ClanBattleDoc[]>([]);
+  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [playoff, setPlayoff] = useState<PlayoffTournamentDoc | null>(null);
+
+  const [preselectedDefender, setPreselectedDefender] = useState<ClanDoc | null>(null);
+  const [showCrestModal, setShowCrestModal] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const loadWorldData = useCallback(async (userProfile: UserProfilePublic | null) => {
+    try {
+      const [fetchedClans, fetchedFacs] = await Promise.all([
+        fetchAllClans(),
+        fetchAllFaculties(),
+      ]);
+      setClans(fetchedClans);
+      setFacultyStates(fetchedFacs);
+
+      const po = await fetchOrBuildPlayoffTournament(fetchedClans);
+      setPlayoff(po);
+
+      if (userProfile) {
+        const [facBattles, myFriends] = await Promise.all([
+          fetchFacultyBattles(userProfile.facultyId),
+          fetchMyFriendships(userProfile.uid),
+        ]);
+        setBattles(facBattles);
+        setFriendships(myFriends);
+      }
+    } catch (err) {
+      console.error('Failed loading world data:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        await ensureStarterWorldSeeded();
+        const existingProfile = await getUserProfile(user.uid).catch(() => null);
+        if (existingProfile) {
+          setProfile(existingProfile);
+          setNeedsOnboarding(false);
+          setSelectedFacultyId(existingProfile.facultyId);
+          await loadWorldData(existingProfile);
+        } else {
+          setProfile(null);
+          setNeedsOnboarding(true);
+          await loadWorldData(null);
+        }
+      } else {
+        setProfile(null);
+        setNeedsOnboarding(false);
+        setBattles([]);
+        setFriendships([]);
+        await loadWorldData(null);
+      }
+      setAuthReady(true);
+    });
+    return unsub;
+  }, [loadWorldData]);
+
+  async function handleGoogleLogin() {
+    setAuthError('');
+    try {
+      const provider = new GoogleAuthProvider();
+      await signInWithPopup(auth, provider);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Prijava nije uspela.');
+    }
+  }
+
+  async function handleLogout() {
+    await signOut(auth);
+    setActiveTab('map');
+  }
+
+  async function handleCompleteOnboarding(input: {
+    username: string;
+    facultyId: string;
+    departmentId: string;
+    studyYear: StudyYear;
+    customClanName?: string;
+    customCrestConfig?: CrestConfig;
+  }) {
+    if (!firebaseUser) return;
+    const { profile: createdProfile } = await completeStudentOnboarding(firebaseUser, input);
+    setProfile(createdProfile);
+    setNeedsOnboarding(false);
+    setSelectedFacultyId(createdProfile.facultyId);
+    await loadWorldData(createdProfile);
+  }
+
+  const myClan = clans.find((c) => c.id === profile?.clanId) ?? null;
+
+  async function handleSaveCrest(name: string, crestConfig: CrestConfig) {
+    if (!myClan) return;
+    await updateClanIdentity(myClan.id, name, crestConfig);
+    await loadWorldData(profile);
+  }
+
+  async function handleRecordPersonalProgress(opts: {
+    addXp: number;
+    gameType?: MiniGameType;
+    score?: number;
+    won?: boolean;
+  }) {
+    if (!profile) return;
+    const updated = await updateUserAvatarAndProgress(profile, opts);
+    setProfile(updated);
+  }
+
+  async function handleSaveAvatar(avatarConfig: AvatarConfig) {
+    if (!profile) return;
+    const updated = await updateUserAvatarAndProgress(profile, { avatarConfig });
+    setProfile(updated);
+  }
+
+  function handleChallengeFromMap(defenderClan: ClanDoc) {
+    if (!firebaseUser) {
+      handleGoogleLogin();
+      return;
+    }
+    setPreselectedDefender(defenderClan);
+    setActiveTab('battles');
+  }
+
+  const navItems: Array<{ id: TabKey; label: string; icon: typeof MapIcon }> = [
+    { id: 'map', label: 'Mapa', icon: MapIcon },
+    { id: 'battles', label: 'Bitke', icon: Swords },
+    { id: 'practice', label: 'Trening', icon: Gamepad2 },
+    { id: 'leaderboards', label: 'Rang liste', icon: Trophy },
+    { id: 'profile', label: 'Profil', icon: UserIcon },
+  ];
+
+  return (
+    <div className="min-h-screen text-[#2A1D12] flex flex-col">
+      {/* 3-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-40 h-14 bg-[#EFE2C8]/92 backdrop-blur-md border-b border-[#B99C72] px-4 sm:px-6 flex items-center justify-between gap-8 shadow-[0_2px_8px_rgba(42,29,18,0.06)]">
+        {/* Zone 1: Brand Wordmark */}
+        <button
+          type="button"
+          onClick={() => setActiveTab('map')}
+          className="text-xl font-display font-extrabold tracking-wide text-[#2A1D12] whitespace-nowrap shrink-0 hover:text-[#9E2A2B] transition-colors"
+        >
+          FaksWars
+        </button>
+
+        {/* Zone 2: Single-line Nav Links */}
+        <nav className="hidden md:flex items-center gap-7 text-sm font-semibold">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                  active
+                    ? 'text-[#9E2A2B] border-[#9E2A2B]'
+                    : 'text-[#5C442E] border-transparent hover:text-[#2A1D12]'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: 1 Primary Action */}
+        <div className="shrink-0">
+          {!authReady ? (
+            <span className="text-xs text-[#73593E]">Učitavanje...</span>
+          ) : firebaseUser ? (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="px-3.5 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Odjavi se
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              className="px-4 py-2 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              Prijavi se
+            </button>
+          )}
+        </div>
+      </header>
+
+      {authError && (
+        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-3">
+          <div className="px-4 py-2.5 rounded-xl bg-[#9E2A2B]/12 border border-[#9E2A2B]/40 text-xs text-[#7F1D1D] font-medium">
+            {authError}
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Canvas */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 pb-20 md:pb-8">
+        {activeTab === 'map' && (
+          <NoviSadMap
+            clans={clans}
+            facultyStates={facultyStates}
+            selectedFacultyId={selectedFacultyId}
+            onSelectFaculty={setSelectedFacultyId}
+            userProfile={profile}
+            onChallengeClan={handleChallengeFromMap}
+          />
+        )}
+
+        {activeTab === 'leaderboards' && (
+          <LeaderboardsView
+            clans={clans}
+            facultyStates={facultyStates}
+            userProfile={profile}
+          />
+        )}
+
+        {(activeTab === 'battles' || activeTab === 'practice' || activeTab === 'profile') &&
+          !firebaseUser && (
+            <div className="max-w-lg mx-auto my-12 bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-8 text-center space-y-4 shadow-[0_6px_24px_rgba(42,29,18,0.1)]">
+              <h2 className="text-2xl font-bold text-[#2A1D12]">Pridruži se svom fakultetu</h2>
+              <p className="text-sm text-[#5C442E] leading-relaxed">
+                Prijavi se da zaključaš svoj smer i godinu, osnuješ ili uđeš u klan i igraš 5v5 bitke u Slagalici, Mojem broju, Spojnicama, Skočku i Asocijacijama.
+              </p>
+              <button
+                type="button"
+                onClick={handleGoogleLogin}
+                className="px-6 py-3 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-sm inline-flex items-center gap-2 transition-colors shadow-sm"
+              >
+                <LogIn className="w-4 h-4" /> Prijavi se Google nalogom
+              </button>
+            </div>
+          )}
+
+        {activeTab === 'battles' && firebaseUser && profile && myClan && (
+          <ClanBattlesAndPlayoffView
+            profile={profile}
+            myClan={myClan}
+            allClans={clans}
+            battles={battles}
+            playoff={playoff}
+            preselectedDefender={preselectedDefender}
+            onClearPreselected={() => setPreselectedDefender(null)}
+            onOpenCrestBuilder={() => setShowCrestModal(true)}
+            onRefreshAll={() => loadWorldData(profile)}
+            onRecordPersonalProgress={handleRecordPersonalProgress}
+          />
+        )}
+
+        {activeTab === 'practice' && firebaseUser && profile && (
+          <PracticeArenaView
+            profile={profile}
+            onRecordPractice={handleRecordPersonalProgress}
+          />
+        )}
+
+        {activeTab === 'profile' && firebaseUser && profile && myClan && (
+          <ProfileAndFriendsView
+            profile={profile}
+            clan={myClan}
+            allClans={clans}
+            friendships={friendships}
+            onRefreshFriends={async () => {
+              const f = await fetchMyFriendships(profile.uid);
+              setFriendships(f);
+            }}
+            onSaveAvatar={handleSaveAvatar}
+          />
+        )}
+      </main>
+
+      {/* Mobile Bottom Thumb-Zone Navigation (<= 15% cap) */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#EFE2C8]/95 backdrop-blur-md border-t border-[#B99C72] grid grid-cols-5 items-center">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`h-full flex flex-col items-center justify-center gap-0.5 ${
+                active ? 'text-[#9E2A2B]' : 'text-[#6A5037]'
+              }`}
+            >
+              <Icon className="w-5 h-5" />
+              <span className="text-[10px] font-semibold whitespace-nowrap">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Onboarding Modal */}
+      {firebaseUser && needsOnboarding && (
+        <OnboardingModal
+          existingClans={clans}
+          onComplete={handleCompleteOnboarding}
+        />
+      )}
+
+      {/* Captain Crest Builder Modal */}
+      {showCrestModal && myClan && (
+        <CrestBuilderModal
+          clan={myClan}
+          onSave={handleSaveCrest}
+          onClose={() => setShowCrestModal(false)}
+        />
+      )}
+    </div>
+  );
+}

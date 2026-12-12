@@ -1,0 +1,499 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Reusable Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified()
+        && request.auth.token.email == 'neckedjewelryshop@gmail.com';
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShortText(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // -------------------------------------------------------------------------
+    // Connection test probe
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Faculties (Publicly readable Novi Sad campus map pins)
+    // -------------------------------------------------------------------------
+    function isValidFaculty(data) {
+      return data.keys().hasAll(['id', 'name', 'shortName', 'latitude', 'longitude', 'address', 'totalPoints'])
+        && data.keys().hasOnly(['id', 'name', 'shortName', 'latitude', 'longitude', 'address', 'topClanId', 'topClanName', 'currentCrownUntil', 'totalPoints'])
+        && isValidId(data.id)
+        && isValidShortText(data.name, 2, 140)
+        && isValidShortText(data.shortName, 2, 32)
+        && data.latitude is number
+        && data.longitude is number
+        && isValidShortText(data.address, 2, 180)
+        && data.totalPoints is int && data.totalPoints >= 0 && data.totalPoints <= 10000000
+        && (!('topClanId' in data) || isValidShortText(data.topClanId, 0, 128))
+        && (!('topClanName' in data) || isValidShortText(data.topClanName, 0, 80))
+        && (!('currentCrownUntil' in data) || isValidShortText(data.currentCrownUntil, 0, 64));
+    }
+
+    match /faculties/{facultyId} {
+      allow get: if isValidId(facultyId);
+      allow list: if true;
+      allow create: if isVerified() && isValidId(facultyId) && isValidFaculty(incoming()) && incoming().id == facultyId;
+      allow update: if isVerified() && isValidId(facultyId) && isValidFaculty(incoming())
+        && incoming().id == existing().id
+        && incoming().diff(existing()).affectedKeys().hasOnly(['topClanId', 'topClanName', 'currentCrownUntil', 'totalPoints']);
+    }
+
+    // -------------------------------------------------------------------------
+    // Users Public (No PII) & Users Private (Owner-only PII)
+    // -------------------------------------------------------------------------
+    function isValidUserPublic(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'username', 'usernameLower', 'facultyId', 'departmentId',
+          'studyYear', 'clanId', 'semesterLockedUntil', 'level', 'xp',
+          'streakDays', 'lastActiveDate', 'avatarConfig', 'gameStats',
+          'achievements', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'username', 'usernameLower', 'facultyId', 'departmentId',
+          'studyYear', 'clanId', 'semesterLockedUntil', 'level', 'xp',
+          'streakDays', 'lastActiveDate', 'avatarConfig', 'gameStats',
+          'achievements', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && isValidId(data.uid)
+        && isValidShortText(data.username, 3, 24)
+        && isValidShortText(data.usernameLower, 3, 24)
+        && isValidId(data.facultyId)
+        && isValidId(data.departmentId)
+        && data.studyYear is int && data.studyYear >= 1 && data.studyYear <= 5
+        && data.clanId == (data.departmentId + '_y' + string(data.studyYear))
+        && isValidShortText(data.semesterLockedUntil, 8, 40)
+        && data.level is int && data.level >= 1 && data.level <= 200
+        && data.xp is int && data.xp >= 0 && data.xp <= 10000000
+        && data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 3650
+        && isValidShortText(data.lastActiveDate, 8, 24)
+        && data.avatarConfig is map
+        && data.gameStats is map
+        && data.achievements is list && data.achievements.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users_public/{uid} {
+      allow get: if isSignedIn() && isValidId(uid);
+      allow list: if isSignedIn();
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPublic(incoming(), uid)
+        && incoming().level == 1
+        && incoming().xp == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPublic(incoming(), uid)
+        // Semester lock: academic identity is strictly immutable after onboarding
+        && incoming().uid == existing().uid
+        && incoming().facultyId == existing().facultyId
+        && incoming().departmentId == existing().departmentId
+        && incoming().studyYear == existing().studyYear
+        && incoming().clanId == existing().clanId
+        && incoming().semesterLockedUntil == existing().semesterLockedUntil
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'level', 'xp', 'streakDays', 'lastActiveDate', 'avatarConfig',
+          'gameStats', 'achievements', 'updatedAt'
+        ]);
+    }
+
+    function isValidUserPrivate(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidShortText(data.email, 3, 160)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users_private/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPrivate(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPrivate(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+    }
+
+    // -------------------------------------------------------------------------
+    // Usernames uniqueness index
+    // -------------------------------------------------------------------------
+    match /usernames/{usernameLower} {
+      allow get: if isSignedIn() && isValidShortText(usernameLower, 3, 24);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidShortText(usernameLower, 3, 24)
+        && incoming().keys().hasAll(['uid', 'username', 'createdAt'])
+        && incoming().keys().hasOnly(['uid', 'username', 'createdAt'])
+        && incoming().uid == request.auth.uid
+        && isValidShortText(incoming().username, 3, 24)
+        && incoming().createdAt == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Clans (Strict 1 Department + 1 Year = 1 Clan)
+    // -------------------------------------------------------------------------
+    function isValidClan(data, clanId) {
+      return data.keys().hasAll([
+          'id', 'facultyId', 'departmentId', 'departmentName', 'studyYear',
+          'name', 'crestConfig', 'points', 'wins', 'losses',
+          'memberCount', 'captainId', 'isStarterRival', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'facultyId', 'departmentId', 'departmentName', 'studyYear',
+          'name', 'crestConfig', 'points', 'wins', 'losses',
+          'memberCount', 'captainId', 'isStarterRival', 'createdAt', 'updatedAt'
+        ])
+        && data.id == clanId
+        && isValidId(data.id)
+        && isValidId(data.facultyId)
+        && isValidId(data.departmentId)
+        && isValidShortText(data.departmentName, 2, 140)
+        && data.studyYear is int && data.studyYear >= 1 && data.studyYear <= 5
+        && data.id == (data.departmentId + '_y' + string(data.studyYear))
+        && isValidShortText(data.name, 3, 48)
+        && data.crestConfig is map
+        && data.points is int && data.points >= 0 && data.points <= 10000000
+        && data.wins is int && data.wins >= 0 && data.wins <= 100000
+        && data.losses is int && data.losses >= 0 && data.losses <= 100000
+        && data.memberCount is int && data.memberCount >= 1 && data.memberCount <= 10000
+        && isValidShortText(data.captainId, 3, 128)
+        && data.isStarterRival is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /clans/{clanId} {
+      allow get: if isValidId(clanId);
+      allow list: if true;
+      allow create: if isVerified()
+        && isValidId(clanId)
+        && isValidClan(incoming(), clanId)
+        && incoming().captainId == request.auth.uid
+        && incoming().isStarterRival == false
+        && incoming().points == 0
+        && incoming().wins == 0
+        && incoming().losses == 0
+        && incoming().memberCount == 1
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(clanId)
+        && isValidClan(incoming(), clanId)
+        && incoming().id == existing().id
+        && incoming().facultyId == existing().facultyId
+        && incoming().departmentId == existing().departmentId
+        && incoming().studyYear == existing().studyYear
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().captainId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'crestConfig', 'updatedAt'])
+          )
+          || (
+            incoming().memberCount == existing().memberCount + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberCount', 'updatedAt'])
+          )
+          || (
+            incoming().points <= existing().points + 400
+            && incoming().points >= existing().points - 15
+            && incoming().wins <= existing().wins + 1
+            && incoming().losses <= existing().losses + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['points', 'wins', 'losses', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerified() && existing().isStarterRival == true;
+    }
+
+    function isValidClanMember(data, uid) {
+      return data.keys().hasAll(['uid', 'username', 'role', 'level', 'avatarConfig', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'role', 'level', 'avatarConfig', 'joinedAt'])
+        && data.uid == uid
+        && isValidShortText(data.username, 3, 24)
+        && data.role in ['captain', 'member']
+        && data.level is int && data.level >= 1 && data.level <= 200
+        && data.avatarConfig is map
+        && data.joinedAt is timestamp;
+    }
+
+    match /clans/{clanId}/members/{uid} {
+      allow get: if isSignedIn() && isValidId(clanId) && isValidId(uid);
+      allow list: if isSignedIn() && isValidId(clanId);
+      allow create: if isVerified()
+        && isValidId(clanId) && isValidId(uid)
+        && isValidClanMember(incoming(), uid)
+        && (uid == request.auth.uid || get(/databases/$(database)/documents/clans/$(clanId)).data.isStarterRival == true)
+        && incoming().joinedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(clanId) && isValidId(uid)
+        && isValidClanMember(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().joinedAt == existing().joinedAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['level', 'avatarConfig', 'role']);
+    }
+
+    // -------------------------------------------------------------------------
+    // Friendships (Participants only)
+    // -------------------------------------------------------------------------
+    function isValidFriendship(data, friendshipId) {
+      return data.keys().hasAll(['id', 'requesterId', 'addresseeId', 'participants', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'requesterId', 'addresseeId', 'participants', 'status', 'createdAt', 'updatedAt'])
+        && data.id == friendshipId
+        && isValidId(data.requesterId)
+        && isValidId(data.addresseeId)
+        && data.requesterId != data.addresseeId
+        && data.participants is list && data.participants.size() == 2
+        && data.requesterId in data.participants
+        && data.addresseeId in data.participants
+        && data.status in ['pending', 'accepted']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /friendships/{friendshipId} {
+      allow get: if isVerified() && isValidId(friendshipId) && (request.auth.uid in existing().participants);
+      allow list: if isVerified() && (request.auth.uid in existing().participants);
+      allow create: if isVerified()
+        && isValidId(friendshipId)
+        && isValidFriendship(incoming(), friendshipId)
+        && incoming().requesterId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(friendshipId)
+        && isValidFriendship(incoming(), friendshipId)
+        && request.auth.uid == existing().addresseeId
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && incoming().requesterId == existing().requesterId
+        && incoming().addresseeId == existing().addresseeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(friendshipId) && (request.auth.uid in existing().participants);
+    }
+
+    // -------------------------------------------------------------------------
+    // Clan Battles (5v5 Best of 5) & Boards Subcollection
+    // -------------------------------------------------------------------------
+    function isValidClanBattle(data, battleId) {
+      return data.keys().hasAll([
+          'id', 'facultyId', 'challengerClanId', 'defenderClanId',
+          'challengerClanName', 'defenderClanName', 'challengerSubtitle', 'defenderSubtitle',
+          'challengerYear', 'defenderYear', 'challengerCaptainId', 'defenderCaptainId',
+          'participantUids', 'challengerLineup', 'defenderLineup', 'status',
+          'challengerScore', 'defenderScore', 'winnerClanId', 'pointsAwarded',
+          'isPlayoff', 'isRivalSimulation', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'facultyId', 'challengerClanId', 'defenderClanId',
+          'challengerClanName', 'defenderClanName', 'challengerSubtitle', 'defenderSubtitle',
+          'challengerYear', 'defenderYear', 'challengerCaptainId', 'defenderCaptainId',
+          'participantUids', 'challengerLineup', 'defenderLineup', 'status',
+          'challengerScore', 'defenderScore', 'winnerClanId', 'pointsAwarded',
+          'isPlayoff', 'isRivalSimulation', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id == battleId
+        && isValidId(data.facultyId)
+        && isValidId(data.challengerClanId)
+        && isValidId(data.defenderClanId)
+        && data.challengerClanId != data.defenderClanId
+        && isValidShortText(data.challengerClanName, 2, 64)
+        && isValidShortText(data.defenderClanName, 2, 64)
+        && isValidShortText(data.challengerSubtitle, 2, 160)
+        && isValidShortText(data.defenderSubtitle, 2, 160)
+        && data.challengerYear is int && data.challengerYear >= 1 && data.challengerYear <= 5
+        && data.defenderYear is int && data.defenderYear >= 1 && data.defenderYear <= 5
+        && isValidShortText(data.challengerCaptainId, 3, 128)
+        && isValidShortText(data.defenderCaptainId, 3, 128)
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 12
+        && data.challengerLineup is list && data.challengerLineup.size() == 5
+        && data.defenderLineup is list && data.defenderLineup.size() <= 5
+        && data.status in ['pending_accept', 'active', 'completed', 'expired']
+        && data.challengerScore is int && data.challengerScore >= 0 && data.challengerScore <= 5
+        && data.defenderScore is int && data.defenderScore >= 0 && data.defenderScore <= 5
+        && isValidShortText(data.winnerClanId, 0, 128)
+        && data.pointsAwarded is int && data.pointsAwarded >= 0 && data.pointsAwarded <= 500
+        && data.isPlayoff is bool
+        && data.isRivalSimulation is bool
+        && isValidShortText(data.expiresAt, 8, 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /clan_battles/{battleId} {
+      allow get: if isSignedIn() && isValidId(battleId);
+      allow list: if isSignedIn() && resource.data.facultyId is string;
+      allow create: if isVerified()
+        && isValidId(battleId)
+        && isValidClanBattle(incoming(), battleId)
+        && (request.auth.uid in incoming().participantUids)
+        && incoming().challengerScore == 0
+        && incoming().defenderScore == 0
+        && incoming().winnerClanId == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(battleId)
+        && isValidClanBattle(incoming(), battleId)
+        // Terminal state locking
+        && existing().status != 'completed'
+        && existing().status != 'expired'
+        && (request.auth.uid in existing().participantUids || request.auth.uid == existing().defenderCaptainId || isAdmin())
+        && incoming().id == existing().id
+        && incoming().facultyId == existing().facultyId
+        && incoming().challengerClanId == existing().challengerClanId
+        && incoming().defenderClanId == existing().defenderClanId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().status == 'pending_accept'
+            && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['defenderLineup', 'participantUids', 'status', 'updatedAt'])
+          )
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['challengerScore', 'defenderScore', 'winnerClanId', 'pointsAwarded', 'status', 'updatedAt'])
+          )
+        );
+    }
+
+    function isValidBattleBoard(data) {
+      return data.keys().hasAll([
+          'boardNumber', 'gameType', 'gameSeed', 'challengerUserId', 'challengerUsername',
+          'defenderUserId', 'defenderUsername', 'challengerPoints', 'challengerTimeMs',
+          'defenderPoints', 'defenderTimeMs', 'winnerSide', 'status', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'boardNumber', 'gameType', 'gameSeed', 'challengerUserId', 'challengerUsername',
+          'defenderUserId', 'defenderUsername', 'challengerPoints', 'challengerTimeMs',
+          'defenderPoints', 'defenderTimeMs', 'winnerSide', 'status', 'updatedAt'
+        ])
+        && data.boardNumber is int && data.boardNumber >= 1 && data.boardNumber <= 5
+        && data.gameType in ['slagalica', 'moj_broj', 'spojnice', 'skocko', 'asocijacije']
+        && data.gameSeed is map
+        && isValidShortText(data.challengerUserId, 2, 128)
+        && isValidShortText(data.challengerUsername, 2, 32)
+        && isValidShortText(data.defenderUserId, 2, 128)
+        && isValidShortText(data.defenderUsername, 2, 32)
+        && data.challengerPoints is int && data.challengerPoints >= 0 && data.challengerPoints <= 100
+        && data.challengerTimeMs is int && data.challengerTimeMs >= 0 && data.challengerTimeMs <= 120000
+        && data.defenderPoints is int && data.defenderPoints >= 0 && data.defenderPoints <= 100
+        && data.defenderTimeMs is int && data.defenderTimeMs >= 0 && data.defenderTimeMs <= 120000
+        && data.winnerSide in ['pending', 'challenger', 'defender']
+        && data.status in ['pending', 'challenger_done', 'defender_done', 'resolved']
+        && data.updatedAt is timestamp;
+    }
+
+    match /clan_battles/{battleId}/boards/{boardNumber} {
+      allow get: if isSignedIn() && isValidId(battleId) && isValidId(boardNumber);
+      allow list: if isSignedIn() && isValidId(battleId);
+      allow create: if isVerified()
+        && isValidId(battleId) && isValidId(boardNumber)
+        && isValidBattleBoard(incoming())
+        && exists(/databases/$(database)/documents/clan_battles/$(battleId))
+        && (request.auth.uid in get(/databases/$(database)/documents/clan_battles/$(battleId)).data.participantUids)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(battleId) && isValidId(boardNumber)
+        && isValidBattleBoard(incoming())
+        && existing().status != 'resolved'
+        && (request.auth.uid in get(/databases/$(database)/documents/clan_battles/$(battleId)).data.participantUids)
+        && incoming().boardNumber == existing().boardNumber
+        && incoming().gameType == existing().gameType
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'challengerPoints', 'challengerTimeMs', 'defenderPoints', 'defenderTimeMs',
+          'winnerSide', 'status', 'updatedAt'
+        ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Playoff Tournaments (Saturday Faks Ratovi)
+    // -------------------------------------------------------------------------
+    function isValidPlayoff(data, tournamentId) {
+      return data.keys().hasAll(['id', 'weekLabel', 'status', 'championClanId', 'championClanName', 'championFacultyId', 'matches', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'weekLabel', 'status', 'championClanId', 'championClanName', 'championFacultyId', 'matches', 'updatedAt'])
+        && data.id == tournamentId
+        && isValidShortText(data.weekLabel, 3, 64)
+        && data.status in ['upcoming', 'quarterfinals', 'semifinals', 'finals', 'completed']
+        && isValidShortText(data.championClanId, 0, 128)
+        && isValidShortText(data.championClanName, 0, 64)
+        && isValidShortText(data.championFacultyId, 0, 64)
+        && data.matches is list && data.matches.size() <= 16
+        && data.updatedAt is timestamp;
+    }
+
+    match /playoff_tournaments/{tournamentId} {
+      allow get: if isValidId(tournamentId);
+      allow list: if true;
+      allow create: if isVerified()
+        && isValidId(tournamentId)
+        && isValidPlayoff(incoming(), tournamentId)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(tournamentId)
+        && isValidPlayoff(incoming(), tournamentId)
+        && existing().status != 'completed'
+        && incoming().id == existing().id
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'championClanId', 'championClanName', 'championFacultyId', 'matches', 'updatedAt'
+        ]);
+    }
+  }
+}
