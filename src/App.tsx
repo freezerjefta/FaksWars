@@ -52,6 +52,7 @@ import { NoviSadMap } from './components/NoviSadMap';
 import { OnboardingModal } from './components/OnboardingModal';
 import { PracticeArenaView } from './components/PracticeArenaView';
 import { ProfileAndFriendsView } from './components/ProfileAndFriendsView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 type TabKey = 'map' | 'battles' | 'practice' | 'leaderboards' | 'profile';
 
@@ -331,8 +332,9 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: 1 Primary Action */}
-        <div className="shrink-0">
+        {/* Zone 3: Install & Primary Auth Action */}
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton />
           {!authReady ? (
             <span className="text-xs text-[#73593E]">Učitavanje...</span>
           ) : firebaseUser ? (
@@ -512,6 +514,8 @@ export default function App() {
           onClose={() => setShowCrestModal(false)}
         />
       )}
+
+      <OfflineIndicator />
     </div>
   );
 }
