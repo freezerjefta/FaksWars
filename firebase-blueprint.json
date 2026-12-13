@@ -188,6 +188,40 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "weekLabel", "status", "championClanId", "championClanName", "championFacultyId", "matches", "updatedAt"]
+    },
+    "GameSession": {
+      "title": "GameSession",
+      "description": "Server-only anti-cheat mini-game session holding secrets, clues, attempts, and timing",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "enum": ["practice", "battle"] },
+        "gameType": { "type": "string", "enum": ["slagalica", "moj_broj", "spojnice", "skocko", "asocijacije"] },
+        "seedKey": { "type": "string", "maxLength": 128 },
+        "startedAt": { "type": "integer" },
+        "expiresAt": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "finished": { "type": "boolean" },
+        "finalPoints": { "type": "integer" },
+        "finalTimeMs": { "type": "integer" }
+      },
+      "required": ["sessionId", "uid", "mode", "gameType", "seedKey", "startedAt", "expiresAt", "durationMs", "finished", "finalPoints", "finalTimeMs"]
+    },
+    "SeedClaim": {
+      "title": "SeedClaim",
+      "description": "Server-only single-submission lock per player and seedKey",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "seedKey": { "type": "string", "maxLength": 128 },
+        "sessionId": { "type": "string", "maxLength": 128 },
+        "startedAt": { "type": "integer" },
+        "expiresAt": { "type": "integer" },
+        "submitted": { "type": "boolean" }
+      },
+      "required": ["id", "uid", "seedKey", "sessionId", "startedAt", "expiresAt", "submitted"]
     }
   },
   "firestore": {
@@ -230,6 +264,14 @@
     "/playoff_tournaments/{tournamentId}": {
       "schema": { "$ref": "#/entities/PlayoffTournament" },
       "description": "Saturday Faks Ratovi knockout tournament state"
+    },
+    "/game_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/GameSession" },
+      "description": "Server-only game sessions (client access denied)"
+    },
+    "/game_seed_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/SeedClaim" },
+      "description": "Server-only seedKey submission locks (client access denied)"
     }
   }
 }

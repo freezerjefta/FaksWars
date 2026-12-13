@@ -2,22 +2,25 @@ import { useEffect, useState } from 'react';
 import { Check, Delete, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import { soundFx } from '../../utils/soundFx';
+import type { GameFinishResult } from './MiniGameArena';
 
 interface Props {
-  seedKey: string;
-  onComplete: (result: { points: number; timeMs: number; summary: string }) => void;
+  battleContext?: { battleId: string; boardNumber: number };
+  onComplete: (result: GameFinishResult) => void;
 }
 
 type ExprToken =
   | { kind: 'num'; value: number; tileIdx: number }
   | { kind: 'op'; value: '+' | '-' | '*' | '/' | '(' | ')' };
 
-export function MojBrojGame({ seedKey, onComplete }: Props) {
+export function MojBrojGame({ battleContext, onComplete }: Props) {
+  const [sessionId, setSessionId] = useState('');
   const [target, setTarget] = useState(0);
   const [numbers, setNumbers] = useState<number[]>([]);
   const [tokens, setTokens] = useState<ExprToken[]>([]);
   const [timeLeft, setTimeLeft] = useState(60);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [submitted, setSubmitted] = useState(false);
   const [feedback, setFeedback] = useState<{
     valid: boolean;
@@ -29,23 +32,33 @@ export function MojBrojGame({ seedKey, onComplete }: Props) {
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ target: number; numbers: number[]; durationSec: number }>('/api/game/moj-broj/start', {
-      method: 'POST',
-      body: JSON.stringify({ seedKey }),
-    }).then((data) => {
-      if (!active) return;
-      setTarget(data.target);
-      setNumbers(data.numbers);
-      setTimeLeft(data.durationSec);
-      setLoading(false);
-    });
+    apiFetch<{ sessionId: string; target: number; numbers: number[]; durationSec: number }>(
+      '/api/game/moj-broj/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+      },
+    )
+      .then((data) => {
+        if (!active) return;
+        setSessionId(data.sessionId);
+        setTarget(data.target);
+        setNumbers(data.numbers);
+        setTimeLeft(data.durationSec);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Greška pri pokretanju igre.');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seedKey]);
+  }, [battleContext]);
 
   useEffect(() => {
-    if (loading || submitted) return;
+    if (loading || loadError || submitted) return;
     if (timeLeft <= 0) {
       handleSubmit();
       return;
@@ -56,7 +69,7 @@ export function MojBrojGame({ seedKey, onComplete }: Props) {
     }, 1000);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, submitted, timeLeft]);
+  }, [loading, loadError, submitted, timeLeft]);
 
   const usedTileIndices = tokens
     .filter((t): t is Extract<ExprToken, { kind: 'num' }> => t.kind === 'num')
@@ -81,38 +94,48 @@ export function MojBrojGame({ seedKey, onComplete }: Props) {
   }
 
   async function handleSubmit() {
-    if (submitted) return;
+    if (submitted || !sessionId) return;
     setSubmitted(true);
-    const res = await apiFetch<{
-      valid: boolean;
-      result?: number;
-      diff?: number;
-      points: number;
-      reason?: string;
-      timeMs: number;
-    }>('/api/game/moj-broj/submit', {
-      method: 'POST',
-      body: JSON.stringify({ seedKey, expression: expressionString }),
-    });
-
-    if (res.points >= 20) soundFx.playVictory();
-    else if (res.points > 0) soundFx.playCorrect();
-    else soundFx.playWrong();
-
-    setFeedback(res);
-    setTimeout(() => {
-      onComplete({
-        points: res.points,
-        timeMs: res.timeMs,
-        summary: res.valid
-          ? `Rezultat ${res.result} (traženo ${target}, odstupanje ${res.diff}) — ${res.points} poena`
-          : res.reason || 'Neispravan izraz — 0 poena',
+    try {
+      const res = await apiFetch<{
+        valid: boolean;
+        result?: number;
+        diff?: number;
+        points: number;
+        reason?: string;
+        timeMs: number;
+        sessionId: string;
+      }>('/api/game/moj-broj/submit', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId, expression: expressionString }),
       });
-    }, 1800);
+
+      if (res.points >= 20) soundFx.playVictory();
+      else if (res.points > 0) soundFx.playCorrect();
+      else soundFx.playWrong();
+
+      setFeedback(res);
+      setTimeout(() => {
+        onComplete({
+          sessionId: res.sessionId,
+          points: res.points,
+          timeMs: res.timeMs,
+          summary: res.valid
+            ? `Rezultat ${res.result} (traženo ${target}, odstupanje ${res.diff}) — ${res.points} poena`
+            : res.reason || 'Neispravan izraz — 0 poena',
+        });
+      }, 1800);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Greška pri slanju izraza.');
+    }
   }
 
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#5C442E]">Generisanje brojeva...</div>;
+  }
+
+  if (loadError) {
+    return <div className="py-16 text-center text-sm font-semibold text-[#9E2A2B]">{loadError}</div>;
   }
 
   return (

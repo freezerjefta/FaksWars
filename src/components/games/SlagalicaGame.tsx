@@ -2,17 +2,20 @@ import { useEffect, useState } from 'react';
 import { Check, Delete, RotateCcw } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import { soundFx } from '../../utils/soundFx';
+import type { GameFinishResult } from './MiniGameArena';
 
 interface Props {
-  seedKey: string;
-  onComplete: (result: { points: number; timeMs: number; summary: string }) => void;
+  battleContext?: { battleId: string; boardNumber: number };
+  onComplete: (result: GameFinishResult) => void;
 }
 
-export function SlagalicaGame({ seedKey, onComplete }: Props) {
+export function SlagalicaGame({ battleContext, onComplete }: Props) {
+  const [sessionId, setSessionId] = useState('');
   const [letters, setLetters] = useState<string[]>([]);
   const [usedIndices, setUsedIndices] = useState<number[]>([]);
   const [timeLeft, setTimeLeft] = useState(60);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [submitted, setSubmitted] = useState(false);
   const [feedback, setFeedback] = useState<{
     valid: boolean;
@@ -23,22 +26,32 @@ export function SlagalicaGame({ seedKey, onComplete }: Props) {
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ letters: string[]; durationSec: number }>('/api/game/slagalica/start', {
-      method: 'POST',
-      body: JSON.stringify({ seedKey }),
-    }).then((data) => {
-      if (!active) return;
-      setLetters(data.letters);
-      setTimeLeft(data.durationSec);
-      setLoading(false);
-    });
+    apiFetch<{ sessionId: string; letters: string[]; durationSec: number }>(
+      '/api/game/slagalica/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+      },
+    )
+      .then((data) => {
+        if (!active) return;
+        setSessionId(data.sessionId);
+        setLetters(data.letters);
+        setTimeLeft(data.durationSec);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Greška pri pokretanju runde.');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seedKey]);
+  }, [battleContext]);
 
   useEffect(() => {
-    if (loading || submitted) return;
+    if (loading || loadError || submitted) return;
     if (timeLeft <= 0) {
       handleSubmitWord();
       return;
@@ -49,7 +62,7 @@ export function SlagalicaGame({ seedKey, onComplete }: Props) {
     }, 1000);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, submitted, timeLeft]);
+  }, [loading, loadError, submitted, timeLeft]);
 
   const assembledWord = usedIndices.map((i) => letters[i]).join('');
 
@@ -72,36 +85,46 @@ export function SlagalicaGame({ seedKey, onComplete }: Props) {
   }
 
   async function handleSubmitWord() {
-    if (submitted) return;
+    if (submitted || !sessionId) return;
     setSubmitted(true);
-    const res = await apiFetch<{
-      valid: boolean;
-      points: number;
-      reason?: string;
-      bestWord?: string;
-      timeMs: number;
-    }>('/api/game/slagalica/submit', {
-      method: 'POST',
-      body: JSON.stringify({ seedKey, word: assembledWord }),
-    });
-
-    if (res.points > 0) soundFx.playVictory();
-    else soundFx.playWrong();
-
-    setFeedback(res);
-    setTimeout(() => {
-      onComplete({
-        points: res.points,
-        timeMs: res.timeMs,
-        summary: res.valid
-          ? `Reč "${assembledWord.toUpperCase()}" — ${res.points} poena (najduža: ${res.bestWord?.toUpperCase()})`
-          : `${res.reason || 'Bez validne reči'} (najduža: ${res.bestWord?.toUpperCase()})`,
+    try {
+      const res = await apiFetch<{
+        valid: boolean;
+        points: number;
+        reason?: string;
+        bestWord?: string;
+        timeMs: number;
+        sessionId: string;
+      }>('/api/game/slagalica/submit', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId, word: assembledWord }),
       });
-    }, 1800);
+
+      if (res.points > 0) soundFx.playVictory();
+      else soundFx.playWrong();
+
+      setFeedback(res);
+      setTimeout(() => {
+        onComplete({
+          sessionId: res.sessionId,
+          points: res.points,
+          timeMs: res.timeMs,
+          summary: res.valid
+            ? `Reč "${assembledWord.toUpperCase()}" — ${res.points} poena (najduža: ${res.bestWord?.toUpperCase()})`
+            : `${res.reason || 'Bez validne reči'} (najduža: ${res.bestWord?.toUpperCase()})`,
+        });
+      }, 1800);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Greška pri slanju reči.');
+    }
   }
 
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#5C442E]">Učitavanje slova...</div>;
+  }
+
+  if (loadError) {
+    return <div className="py-16 text-center text-sm font-semibold text-[#9E2A2B]">{loadError}</div>;
   }
 
   return (

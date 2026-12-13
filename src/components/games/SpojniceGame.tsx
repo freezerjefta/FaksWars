@@ -2,10 +2,11 @@ import { useEffect, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import { soundFx } from '../../utils/soundFx';
+import type { GameFinishResult } from './MiniGameArena';
 
 interface Props {
-  seedKey: string;
-  onComplete: (result: { points: number; timeMs: number; summary: string }) => void;
+  battleContext?: { battleId: string; boardNumber: number };
+  onComplete: (result: GameFinishResult) => void;
 }
 
 interface LeftRowState {
@@ -14,47 +15,53 @@ interface LeftRowState {
   matchedRight?: string;
 }
 
-export function SpojniceGame({ seedKey, onComplete }: Props) {
-  const [setId, setSetId] = useState('');
+export function SpojniceGame({ battleContext, onComplete }: Props) {
+  const [sessionId, setSessionId] = useState('');
   const [title, setTitle] = useState('');
   const [leftRows, setLeftRows] = useState<LeftRowState[]>([]);
   const [rightItems, setRightItems] = useState<string[]>([]);
   const [usedRight, setUsedRight] = useState<string[]>([]);
   const [activeLeftIdx, setActiveLeftIdx] = useState(0);
-  const [attempts, setAttempts] = useState<Array<{ leftText: string; rightText: string }>>([]);
   const [timeLeft, setTimeLeft] = useState(60);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [finished, setFinished] = useState(false);
 
   useEffect(() => {
     let active = true;
     apiFetch<{
-      setId: string;
+      sessionId: string;
       title: string;
       leftItems: string[];
       rightItems: string[];
       durationSec: number;
     }>('/api/game/spojnice/start', {
       method: 'POST',
-      body: JSON.stringify({ seedKey }),
-    }).then((data) => {
-      if (!active) return;
-      setSetId(data.setId);
-      setTitle(data.title);
-      setLeftRows(data.leftItems.map((text) => ({ text, status: 'pending' })));
-      setRightItems(data.rightItems);
-      setTimeLeft(data.durationSec);
-      setLoading(false);
-    });
+      body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+    })
+      .then((data) => {
+        if (!active) return;
+        setSessionId(data.sessionId);
+        setTitle(data.title);
+        setLeftRows(data.leftItems.map((text) => ({ text, status: 'pending' })));
+        setRightItems(data.rightItems);
+        setTimeLeft(data.durationSec);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Greška pri pokretanju Spojnica.');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seedKey]);
+  }, [battleContext]);
 
   useEffect(() => {
-    if (loading || finished) return;
+    if (loading || loadError || finished) return;
     if (timeLeft <= 0) {
-      finalizeGame(attempts);
+      finalizeGame();
       return;
     }
     const timer = setTimeout(() => {
@@ -63,44 +70,44 @@ export function SpojniceGame({ seedKey, onComplete }: Props) {
     }, 1000);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, finished, timeLeft]);
+  }, [loading, loadError, finished, timeLeft]);
 
-  async function finalizeGame(finalAttempts: Array<{ leftText: string; rightText: string }>) {
-    if (finished) return;
+  async function finalizeGame() {
+    if (finished || !sessionId) return;
     setFinished(true);
-    const res = await apiFetch<{
-      points: number;
-      correctCount: number;
-      timeMs: number;
-    }>('/api/game/spojnice/finish', {
-      method: 'POST',
-      body: JSON.stringify({ seedKey, setId, attempts: finalAttempts }),
-    });
-    if (res.points >= 20) soundFx.playVictory();
-    setTimeout(() => {
-      onComplete({
-        points: res.points,
-        timeMs: res.timeMs,
-        summary: `Povezano ${res.correctCount} / 8 parova — ${res.points} poena`,
+    try {
+      const res = await apiFetch<{
+        points: number;
+        correctCount: number;
+        timeMs: number;
+        sessionId: string;
+      }>('/api/game/spojnice/finish', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
       });
-    }, 1200);
+      if (res.points >= 20) soundFx.playVictory();
+      setTimeout(() => {
+        onComplete({
+          sessionId: res.sessionId,
+          points: res.points,
+          timeMs: res.timeMs,
+          summary: `Povezano ${res.correctCount} / 8 parova — ${res.points} poena`,
+        });
+      }, 1200);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Greška pri završetku Spojnica.');
+    }
   }
 
   async function handlePickRight(rightText: string) {
-    if (finished || usedRight.includes(rightText) || activeLeftIdx >= leftRows.length) return;
+    if (finished || !sessionId || usedRight.includes(rightText) || activeLeftIdx >= leftRows.length) return;
     const currentLeft = leftRows[activeLeftIdx];
     if (!currentLeft || currentLeft.status !== 'pending') return;
 
-    const check = await apiFetch<{ correct: boolean; expectedRight: string }>(
-      '/api/game/spojnice/step',
-      {
-        method: 'POST',
-        body: JSON.stringify({ setId, leftText: currentLeft.text, rightText }),
-      },
-    );
-
-    const nextAttempts = [...attempts, { leftText: currentLeft.text, rightText }];
-    setAttempts(nextAttempts);
+    const check = await apiFetch<{ correct: boolean }>('/api/game/spojnice/step', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, leftText: currentLeft.text, rightText }),
+    });
 
     if (check.correct) {
       soundFx.playCorrect();
@@ -114,7 +121,7 @@ export function SpojniceGame({ seedKey, onComplete }: Props) {
         ? {
             ...row,
             status: (check.correct ? 'correct' : 'missed') as 'correct' | 'missed',
-            matchedRight: check.correct ? rightText : check.expectedRight,
+            ...(check.correct ? { matchedRight: rightText } : {}),
           }
         : row,
     );
@@ -128,13 +135,17 @@ export function SpojniceGame({ seedKey, onComplete }: Props) {
       if (anyPending !== -1) {
         setActiveLeftIdx(anyPending);
       } else {
-        finalizeGame(nextAttempts);
+        finalizeGame();
       }
     }
   }
 
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#5C442E]">Priprema spojnica...</div>;
+  }
+
+  if (loadError) {
+    return <div className="py-16 text-center text-sm font-semibold text-[#9E2A2B]">{loadError}</div>;
   }
 
   return (

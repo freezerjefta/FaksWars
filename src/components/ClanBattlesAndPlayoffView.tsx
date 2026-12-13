@@ -34,7 +34,7 @@ import {
   submitBattleBoardScore,
 } from '../services/firestoreService';
 import { ClanCrestSvg } from './ClanCrestSvg';
-import { MiniGameArena } from './games/MiniGameArena';
+import { MiniGameArena, type GameFinishResult } from './games/MiniGameArena';
 
 interface Props {
   profile: UserProfilePublic;
@@ -46,12 +46,7 @@ interface Props {
   onClearPreselected: () => void;
   onOpenCrestBuilder: () => void;
   onRefreshAll: () => Promise<void>;
-  onRecordPersonalProgress: (opts: {
-    addXp: number;
-    gameType: BattleBoardDoc['gameType'];
-    score: number;
-    won?: boolean;
-  }) => Promise<void>;
+  onRefreshProfile: () => Promise<void>;
 }
 
 export function ClanBattlesAndPlayoffView({
@@ -64,7 +59,7 @@ export function ClanBattlesAndPlayoffView({
   onClearPreselected,
   onOpenCrestBuilder,
   onRefreshAll,
-  onRecordPersonalProgress,
+  onRefreshProfile,
 }: Props) {
   const [subTab, setSubTab] = useState<'battles' | 'playoff'>('battles');
   const [members, setMembers] = useState<ClanMemberDoc[]>([]);
@@ -77,10 +72,10 @@ export function ClanBattlesAndPlayoffView({
   );
   const [creatingBattle, setCreatingBattle] = useState(false);
   const [battleError, setBattleError] = useState('');
+  const [playoffError, setPlayoffError] = useState('');
   const [activeBoardPlay, setActiveBoardPlay] = useState<{
     battle: ClanBattleDoc;
     board: BattleBoardDoc;
-    side: 'challenger' | 'defender';
   } | null>(null);
   const [advancingPlayoff, setAdvancingPlayoff] = useState(false);
 
@@ -161,43 +156,43 @@ export function ClanBattlesAndPlayoffView({
   }
 
   async function handleAcceptBattle(battle: ClanBattleDoc) {
-    const lineup = buildDefaultLineup();
-    await acceptClanBattleChallenge(battle, lineup);
-    await onRefreshAll();
-    const refreshedBoards = await fetchBattleBoards(battle.id);
-    setBoards(refreshedBoards);
+    setBattleError('');
+    try {
+      const lineup = buildDefaultLineup();
+      await acceptClanBattleChallenge(battle.id, lineup);
+      await onRefreshAll();
+      const refreshedBoards = await fetchBattleBoards(battle.id);
+      setBoards(refreshedBoards);
+    } catch (err) {
+      setBattleError(err instanceof Error ? err.message : 'Greška pri prihvatanju izazova.');
+    }
   }
 
-  async function handleBoardPlayFinish(res: { points: number; timeMs: number }) {
+  async function handleBoardPlayFinish(res: GameFinishResult) {
     if (!activeBoardPlay) return;
-    const { battle, board, side } = activeBoardPlay;
+    const { battle, board } = activeBoardPlay;
     const updated = await submitBattleBoardScore({
-      battle,
-      board,
-      side,
-      points: res.points,
-      timeMs: res.timeMs,
-    });
-    const wonBoard =
-      updated.board.status === 'resolved' ? updated.board.winnerSide === side : undefined;
-    await onRecordPersonalProgress({
-      addXp: 25 + res.points,
-      gameType: board.gameType,
-      score: res.points,
-      won: wonBoard,
+      battleId: battle.id,
+      boardNumber: board.boardNumber,
+      sessionId: res.sessionId,
     });
     setSelectedBattle(updated.battle);
     const refreshedBoards = await fetchBattleBoards(updated.battle.id);
     setBoards(refreshedBoards);
-    await onRefreshAll();
+    await Promise.all([onRefreshProfile(), onRefreshAll()]);
   }
 
   async function handleAdvancePlayoff() {
     if (!playoff) return;
     setAdvancingPlayoff(true);
+    setPlayoffError('');
     try {
-      await advancePlayoffRound(playoff, allClans);
+      await advancePlayoffRound();
       await onRefreshAll();
+    } catch (err) {
+      setPlayoffError(
+        err instanceof Error ? err.message : 'Greška pri odigravanju Playoff runde.',
+      );
     } finally {
       setAdvancingPlayoff(false);
     }
@@ -511,7 +506,6 @@ export function ClanBattlesAndPlayoffView({
                                 setActiveBoardPlay({
                                   battle: selectedBattle,
                                   board,
-                                  side: mySide!,
                                 })
                               }
                               className="px-4 py-2 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-xs flex items-center gap-1.5"
@@ -565,6 +559,12 @@ export function ClanBattlesAndPlayoffView({
               </button>
             )}
           </div>
+
+          {playoffError && (
+            <p className="text-xs text-[#9E2A2B] font-medium bg-[#FBF3E4] border border-[#9E2A2B]/40 rounded-xl px-4 py-2.5">
+              {playoffError}
+            </p>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
             {(['quarterfinal', 'semifinal', 'final'] as const).map((roundKey) => {
@@ -625,10 +625,10 @@ export function ClanBattlesAndPlayoffView({
       {activeBoardPlay && (
         <MiniGameArena
           gameType={activeBoardPlay.board.gameType}
-          seedKey={
-            (activeBoardPlay.board.gameSeed?.seedKey as string) ||
-            `${activeBoardPlay.battle.id}_b${activeBoardPlay.board.boardNumber}`
-          }
+          battleContext={{
+            battleId: activeBoardPlay.battle.id,
+            boardNumber: activeBoardPlay.board.boardNumber,
+          }}
           contextTitle={`Tabla ${activeBoardPlay.board.boardNumber} · ${activeBoardPlay.battle.challengerClanName} vs ${activeBoardPlay.battle.defenderClanName}`}
           onFinish={handleBoardPlayFinish}
           onClose={() => setActiveBoardPlay(null)}

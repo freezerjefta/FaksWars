@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import { Check, Delete } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import { soundFx } from '../../utils/soundFx';
+import type { GameFinishResult } from './MiniGameArena';
 
 type SkockoSymbol = 'skocko' | 'tref' | 'pik' | 'herc' | 'karo' | 'zvezda';
 
 interface Props {
-  seedKey: string;
-  onComplete: (result: { points: number; timeMs: number; summary: string }) => void;
+  battleContext?: { battleId: string; boardNumber: number };
+  onComplete: (result: GameFinishResult) => void;
 }
 
 const SYMBOL_META: Record<SkockoSymbol, { label: string; color: string; glyph: string }> = {
@@ -25,48 +26,47 @@ interface AttemptRow {
   misplaced: number;
 }
 
-export function SkockoGame({ seedKey, onComplete }: Props) {
-  const [sessionToken, setSessionToken] = useState('');
+export function SkockoGame({ battleContext, onComplete }: Props) {
+  const [sessionId, setSessionId] = useState('');
   const [symbols, setSymbols] = useState<SkockoSymbol[]>([]);
   const [rows, setRows] = useState<AttemptRow[]>([]);
   const [currentGuess, setCurrentGuess] = useState<SkockoSymbol[]>([]);
   const [timeLeft, setTimeLeft] = useState(75);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [finished, setFinished] = useState(false);
   const [solution, setSolution] = useState<SkockoSymbol[] | null>(null);
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ sessionToken: string; symbols: SkockoSymbol[]; durationSec: number }>(
+    apiFetch<{ sessionId: string; symbols: SkockoSymbol[]; durationSec: number }>(
       '/api/game/skocko/start',
       {
         method: 'POST',
-        body: JSON.stringify({ seedKey }),
+        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
       },
-    ).then((data) => {
-      if (!active) return;
-      setSessionToken(data.sessionToken);
-      setSymbols(data.symbols);
-      setTimeLeft(data.durationSec);
-      setLoading(false);
-    });
+    )
+      .then((data) => {
+        if (!active) return;
+        setSessionId(data.sessionId);
+        setSymbols(data.symbols);
+        setTimeLeft(data.durationSec);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Greška pri pokretanju Skočka.');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seedKey]);
+  }, [battleContext]);
 
   useEffect(() => {
-    if (loading || finished) return;
+    if (loading || loadError || finished) return;
     if (timeLeft <= 0) {
-      setFinished(true);
-      soundFx.playWrong();
-      setTimeout(() => {
-        onComplete({
-          points: 0,
-          timeMs: 75000,
-          summary: 'Vreme je isteklo u igri Skočko — 0 poena',
-        });
-      }, 1200);
+      handleTimeoutFinish();
       return;
     }
     const timer = setTimeout(() => {
@@ -75,7 +75,42 @@ export function SkockoGame({ seedKey, onComplete }: Props) {
     }, 1000);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, finished, timeLeft]);
+  }, [loading, loadError, finished, timeLeft]);
+
+  async function handleTimeoutFinish() {
+    if (finished || !sessionId) return;
+    setFinished(true);
+    soundFx.playWrong();
+    try {
+      const res = await apiFetch<{
+        points: number;
+        timeMs: number;
+        solution?: SkockoSymbol[];
+        sessionId: string;
+      }>('/api/game/skocko/finish', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
+      });
+      if (res.solution) setSolution(res.solution);
+      setTimeout(() => {
+        onComplete({
+          sessionId: res.sessionId,
+          points: res.points,
+          timeMs: res.timeMs,
+          summary: 'Vreme je isteklo u igri Skočko — 0 poena',
+        });
+      }, 1200);
+    } catch {
+      setTimeout(() => {
+        onComplete({
+          sessionId,
+          points: 0,
+          timeMs: 75000,
+          summary: 'Vreme je isteklo u igri Skočko — 0 poena',
+        });
+      }, 1200);
+    }
+  }
 
   function addSymbol(sym: SkockoSymbol) {
     if (finished || currentGuess.length >= 4) return;
@@ -84,24 +119,23 @@ export function SkockoGame({ seedKey, onComplete }: Props) {
   }
 
   async function submitRow() {
-    if (finished || currentGuess.length !== 4) return;
-    const attemptNumber = rows.length + 1;
+    if (finished || !sessionId || currentGuess.length !== 4) return;
 
     const res = await apiFetch<{
       exact: number;
       misplaced: number;
+      attemptNumber: number;
       won: boolean;
       finished: boolean;
       points: number;
       timeMs: number;
+      sessionId: string;
       solution?: SkockoSymbol[];
     }>('/api/game/skocko/guess', {
       method: 'POST',
       body: JSON.stringify({
-        seedKey,
-        sessionToken,
+        sessionId,
         guess: currentGuess,
-        attemptNumber,
       }),
     });
 
@@ -116,10 +150,11 @@ export function SkockoGame({ seedKey, onComplete }: Props) {
 
       setTimeout(() => {
         onComplete({
+          sessionId: res.sessionId,
           points: res.points,
           timeMs: res.timeMs,
           summary: res.won
-            ? `Pogođeno u ${attemptNumber}. redu — ${res.points} poena`
+            ? `Pogođeno u ${res.attemptNumber}. redu — ${res.points} poena`
             : 'Kombinacija nije pogođena u 6 pokušaja — 0 poena',
         });
       }, 1700);
@@ -130,6 +165,10 @@ export function SkockoGame({ seedKey, onComplete }: Props) {
 
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#5C442E]">Mešanje kombinacije...</div>;
+  }
+
+  if (loadError) {
+    return <div className="py-16 text-center text-sm font-semibold text-[#9E2A2B]">{loadError}</div>;
   }
 
   return (

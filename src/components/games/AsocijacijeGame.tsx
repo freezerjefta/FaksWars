@@ -2,17 +2,18 @@ import { useEffect, useState } from 'react';
 import { Check, Flag } from 'lucide-react';
 import { apiFetch } from '../../services/apiClient';
 import { soundFx } from '../../utils/soundFx';
+import type { GameFinishResult } from './MiniGameArena';
 
 type ColKey = 'A' | 'B' | 'V' | 'G';
 const COLS: ColKey[] = ['A', 'B', 'V', 'G'];
 
 interface Props {
-  seedKey: string;
-  onComplete: (result: { points: number; timeMs: number; summary: string }) => void;
+  battleContext?: { battleId: string; boardNumber: number };
+  onComplete: (result: GameFinishResult) => void;
 }
 
-export function AsocijacijeGame({ seedKey, onComplete }: Props) {
-  const [setId, setSetId] = useState('');
+export function AsocijacijeGame({ battleContext, onComplete }: Props) {
+  const [sessionId, setSessionId] = useState('');
   const [clues, setClues] = useState<Record<ColKey, Array<string | null>>>({
     A: [null, null, null, null],
     B: [null, null, null, null],
@@ -35,27 +36,34 @@ export function AsocijacijeGame({ seedKey, onComplete }: Props) {
   const [finalAnswer, setFinalAnswer] = useState<string | null>(null);
   const [timeLeft, setTimeLeft] = useState(90);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [finished, setFinished] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
   useEffect(() => {
     let active = true;
-    apiFetch<{ setId: string; durationSec: number }>('/api/game/asocijacije/start', {
+    apiFetch<{ sessionId: string; durationSec: number }>('/api/game/asocijacije/start', {
       method: 'POST',
-      body: JSON.stringify({ seedKey }),
-    }).then((data) => {
-      if (!active) return;
-      setSetId(data.setId);
-      setTimeLeft(data.durationSec);
-      setLoading(false);
-    });
+      body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+    })
+      .then((data) => {
+        if (!active) return;
+        setSessionId(data.sessionId);
+        setTimeLeft(data.durationSec);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(err instanceof Error ? err.message : 'Greška pri pokretanju Asocijacija.');
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seedKey]);
+  }, [battleContext]);
 
   useEffect(() => {
-    if (loading || finished) return;
+    if (loading || loadError || finished) return;
     if (timeLeft <= 0) {
       finishGame(false);
       return;
@@ -66,14 +74,14 @@ export function AsocijacijeGame({ seedKey, onComplete }: Props) {
     }, 1000);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, finished, timeLeft]);
+  }, [loading, loadError, finished, timeLeft]);
 
   async function handleOpenTile(col: ColKey, rowIdx: number) {
-    if (finished || clues[col][rowIdx] !== null || solvedCols[col]) return;
+    if (finished || !sessionId || clues[col][rowIdx] !== null || solvedCols[col]) return;
     soundFx.playClick();
     const res = await apiFetch<{ clue: string }>('/api/game/asocijacije/clue', {
       method: 'POST',
-      body: JSON.stringify({ setId, col, rowIdx }),
+      body: JSON.stringify({ sessionId, col, rowIdx }),
     });
     setClues((prev) => ({
       ...prev,
@@ -83,12 +91,12 @@ export function AsocijacijeGame({ seedKey, onComplete }: Props) {
 
   async function handleGuessCol(col: ColKey, e: React.FormEvent) {
     e.preventDefault();
-    if (finished || solvedCols[col] || !colInputs[col].trim()) return;
+    if (finished || !sessionId || solvedCols[col] || !colInputs[col].trim()) return;
     const res = await apiFetch<{ correct: boolean; canonicalAnswer?: string }>(
       '/api/game/asocijacije/guess',
       {
         method: 'POST',
-        body: JSON.stringify({ setId, target: col, guess: colInputs[col] }),
+        body: JSON.stringify({ sessionId, target: col, guess: colInputs[col] }),
       },
     );
     if (res.correct && res.canonicalAnswer) {
@@ -103,13 +111,13 @@ export function AsocijacijeGame({ seedKey, onComplete }: Props) {
 
   async function handleGuessFinal(e: React.FormEvent) {
     e.preventDefault();
-    if (finished || !finalInput.trim()) return;
+    if (finished || !sessionId || !finalInput.trim()) return;
     const res = await apiFetch<{
       correct: boolean;
       canonicalAnswer?: string;
     }>('/api/game/asocijacije/guess', {
       method: 'POST',
-      body: JSON.stringify({ setId, target: 'FINAL', guess: finalInput }),
+      body: JSON.stringify({ sessionId, target: 'FINAL', guess: finalInput }),
     });
     if (res.correct && res.canonicalAnswer) {
       setFinalAnswer(res.canonicalAnswer);
@@ -120,63 +128,56 @@ export function AsocijacijeGame({ seedKey, onComplete }: Props) {
     }
   }
 
-  async function finishGame(finalSolved: boolean) {
-    if (finished) return;
+  async function finishGame(wasFinalSolved: boolean) {
+    if (finished || !sessionId) return;
     setFinished(true);
-    const openedCounts = {
-      A: clues.A.filter((c) => c !== null).length,
-      B: clues.B.filter((c) => c !== null).length,
-      V: clues.V.filter((c) => c !== null).length,
-      G: clues.G.filter((c) => c !== null).length,
-    };
-    const res = await apiFetch<{
-      points: number;
-      timeMs: number;
-      fullSolution: {
-        A: string;
-        B: string;
-        V: string;
-        G: string;
-        FINAL: string;
-        clues: Record<ColKey, string[]>;
-      };
-    }>('/api/game/asocijacije/finish', {
-      method: 'POST',
-      body: JSON.stringify({
-        seedKey,
-        setId,
-        solvedColumns: {
-          A: Boolean(solvedCols.A),
-          B: Boolean(solvedCols.B),
-          V: Boolean(solvedCols.V),
-          G: Boolean(solvedCols.G),
-        },
-        openedCounts,
-        finalSolved,
-      }),
-    });
-
-    if (finalSolved) soundFx.playVictory();
-    setClues(res.fullSolution.clues);
-    setSolvedCols({
-      A: res.fullSolution.A,
-      B: res.fullSolution.B,
-      V: res.fullSolution.V,
-      G: res.fullSolution.G,
-    });
-    setFinalAnswer(res.fullSolution.FINAL);
-
-    setTimeout(() => {
-      onComplete({
-        points: res.points,
-        timeMs: res.timeMs,
-        summary: `Konačno: "${res.fullSolution.FINAL}" — ${res.points} poena`,
+    try {
+      const res = await apiFetch<{
+        points: number;
+        timeMs: number;
+        sessionId: string;
+        fullSolution: {
+          A: string;
+          B: string;
+          V: string;
+          G: string;
+          FINAL: string;
+          clues: Record<ColKey, string[]>;
+        };
+      }>('/api/game/asocijacije/finish', {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
       });
-    }, 1800);
+
+      if (wasFinalSolved) soundFx.playVictory();
+      setClues(res.fullSolution.clues);
+      setSolvedCols({
+        A: res.fullSolution.A,
+        B: res.fullSolution.B,
+        V: res.fullSolution.V,
+        G: res.fullSolution.G,
+      });
+      setFinalAnswer(res.fullSolution.FINAL);
+
+      setTimeout(() => {
+        onComplete({
+          sessionId: res.sessionId,
+          points: res.points,
+          timeMs: res.timeMs,
+          summary: `Konačno: "${res.fullSolution.FINAL}" — ${res.points} poena`,
+        });
+      }, 1800);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Greška pri završetku Asocijacija.');
+    }
   }
 
   if (loading) {
     return <div className="py-16 text-center text-sm text-[#5C442E]">Priprema asocijacija...</div>;
+  }
+
+  if (loadError) {
+    return <div className="py-16 text-center text-sm font-semibold text-[#9E2A2B]">{loadError}</div>;
   }
 
   return (

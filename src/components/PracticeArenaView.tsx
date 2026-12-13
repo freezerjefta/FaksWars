@@ -6,12 +6,7 @@ import { MiniGameArena } from './games/MiniGameArena';
 
 interface Props {
   profile: UserProfilePublic;
-  onRecordPractice: (opts: {
-    addXp: number;
-    gameType: MiniGameType;
-    score: number;
-    won?: boolean;
-  }) => Promise<void>;
+  onRefreshProfile: () => Promise<void>;
 }
 
 const GAME_ORDER: MiniGameType[] = [
@@ -22,11 +17,8 @@ const GAME_ORDER: MiniGameType[] = [
   'asocijacije',
 ];
 
-export function PracticeArenaView({ profile, onRecordPractice }: Props) {
-  const [activeGame, setActiveGame] = useState<{
-    gameType: MiniGameType;
-    seedKey: string;
-  } | null>(null);
+export function PracticeArenaView({ profile, onRefreshProfile }: Props) {
+  const [activeGameType, setActiveGameType] = useState<MiniGameType | null>(null);
 
   return (
     <div className="space-y-6">
@@ -62,12 +54,7 @@ export function PracticeArenaView({ profile, onRecordPractice }: Props) {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    setActiveGame({
-                      gameType: g,
-                      seedKey: `practice_${g}_${Date.now()}`,
-                    })
-                  }
+                  onClick={() => setActiveGameType(g)}
                   className="w-full py-2.5 px-4 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors shadow-xs"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" /> Igraj {meta.title}
@@ -78,20 +65,14 @@ export function PracticeArenaView({ profile, onRecordPractice }: Props) {
         })}
       </div>
 
-      {activeGame && (
+      {activeGameType && (
         <MiniGameArena
-          gameType={activeGame.gameType}
-          seedKey={activeGame.seedKey}
+          gameType={activeGameType}
           contextTitle="Trening Arena · Server-verifikovana partija"
-          onFinish={async (res) => {
-            await onRecordPractice({
-              addXp: 15 + res.points,
-              gameType: activeGame.gameType,
-              score: res.points,
-              won: res.points > 0,
-            });
+          onFinish={async () => {
+            await onRefreshProfile();
           }}
-          onClose={() => setActiveGame(null)}
+          onClose={() => setActiveGameType(null)}
         />
       )}
     </div>

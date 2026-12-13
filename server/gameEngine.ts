@@ -1,15 +1,38 @@
 import crypto from 'node:crypto';
-import type { MiniGameType } from '../shared/types.ts';
+import type { MiniGameType, StudyYear } from '../shared/types.ts';
 import {
   ASOCIJACIJE_SETS,
   SERBIAN_DICTIONARY_RAW,
   SPOJNICE_SETS,
 } from './serbianData.ts';
 
-const HMAC_SECRET =
-  process.env.GAME_HMAC_SECRET && process.env.GAME_HMAC_SECRET.length >= 16
-    ? process.env.GAME_HMAC_SECRET
-    : crypto.randomBytes(32).toString('hex');
+let ephemeralDevSecret: string | null = null;
+
+export function getGameHmacSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.GAME_HMAC_SECRET?.trim() ?? '';
+  if (configured.length >= 16) {
+    return configured;
+  }
+  if (env.NODE_ENV === 'production') {
+    throw new Error(
+      'GAME_HMAC_SECRET mora biti podešen (najmanje 16 karaktera) kada je NODE_ENV=production.',
+    );
+  }
+  if (!ephemeralDevSecret) {
+    ephemeralDevSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDevSecret;
+}
+
+export function generateOpaqueSessionId(prefix: string): string {
+  const raw = crypto.randomBytes(16).toString('hex');
+  const mac = crypto
+    .createHmac('sha256', getGameHmacSecret())
+    .update(`${prefix}:${raw}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `${prefix}_${raw}_${mac}`;
+}
 
 // ---------------------------------------------------------------------------
 // Serbian Latin Tokenization (supports digraphs lj, nj, dž + č, ć, š, đ, ž)
@@ -209,7 +232,6 @@ export function generateMojBrojSeed(seedId: string) {
   const large = LARGE_NUMBERS[Math.floor(rng() * LARGE_NUMBERS.length)];
   const numbers = [...singles, medium, large];
 
-  // Construct a reachable 3-digit target via random valid ops, or fallback to 100..999
   let target = Math.floor(rng() * 899) + 100;
   for (let attempt = 0; attempt < 25; attempt++) {
     const picked = shuffleWithRng(numbers, rng);
@@ -301,7 +323,6 @@ export function evaluateMojBrojExpression(
     };
   }
 
-  // Verify each number used comes from allowedNumbers at most once
   const available = new Map<number, number>();
   for (const n of allowedNumbers) {
     available.set(n, (available.get(n) ?? 0) + 1);
@@ -325,7 +346,6 @@ export function evaluateMojBrojExpression(
     return { valid: false, points: 0, reason: 'Izraz mora sadržati bar jedan ponuđeni broj.' };
   }
 
-  // Recursive descent parser with strict integer division check
   let pos = 0;
   function peek(): Token | undefined {
     return tokens[pos];
@@ -435,17 +455,35 @@ export function evaluateMojBrojExpression(
 export function generateSpojniceSeed(seedId: string) {
   const rng = mulberry32(`spojnice:${seedId}`);
   const set = SPOJNICE_SETS[Math.floor(rng() * SPOJNICE_SETS.length)];
-  const leftItems = set.pairs.map((p, idx) => ({ id: idx, text: p.left }));
+  const leftItems = set.pairs.map((p) => p.left);
   const rightItems = shuffleWithRng(
-    set.pairs.map((p, idx) => ({ id: idx, text: p.right })),
+    set.pairs.map((p) => p.right),
     rng,
   );
   return {
     setId: set.id,
     title: set.title,
     category: set.category,
-    leftItems: leftItems.map((l) => l.text),
-    rightItems: rightItems.map((r) => r.text),
+    leftItems,
+    rightItems,
+  };
+}
+
+export function checkSpojniceStep(setId: string, leftText: string, rightText: string): {
+  validLeft: boolean;
+  validRight: boolean;
+  correct: boolean;
+} {
+  const set = SPOJNICE_SETS.find((s) => s.id === setId);
+  if (!set) {
+    throw new Error('Nepoznata Spojnica.');
+  }
+  const pair = set.pairs.find((p) => p.left === leftText);
+  const validRight = set.pairs.some((p) => p.right === rightText);
+  return {
+    validLeft: Boolean(pair),
+    validRight,
+    correct: Boolean(pair && validRight && pair.right === rightText),
   };
 }
 
@@ -455,7 +493,7 @@ export function gradeSpojniceMatches(
 ) {
   const set = SPOJNICE_SETS.find((s) => s.id === setId);
   if (!set) {
-    return { points: 0, correctCount: 0, results: [] };
+    return { points: 0, correctCount: 0, results: [], allPairs: [] };
   }
   const pairMap = new Map(set.pairs.map((p) => [p.left, p.right]));
   const seenLeft = new Set<string>();
@@ -485,66 +523,23 @@ export function gradeSpojniceMatches(
 }
 
 // ---------------------------------------------------------------------------
-// 4. SKOČKO (HMAC-signed server secret)
+// 4. SKOČKO (Server-held secret & attempt state — never sent to client)
 // ---------------------------------------------------------------------------
 export const SKOCKO_SYMBOLS = ['skocko', 'tref', 'pik', 'herc', 'karo', 'zvezda'] as const;
 export type SkockoSymbol = (typeof SKOCKO_SYMBOLS)[number];
 
-function signPayload(payload: object): string {
-  const json = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', HMAC_SECRET).update(json).digest('base64url');
-  return `${json}.${sig}`;
-}
-
-function verifyPayload<T>(token: string): T | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [json, sig] = parts;
-  const expected = crypto.createHmac('sha256', HMAC_SECRET).update(json).digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
-    return null;
-  }
-  try {
-    return JSON.parse(Buffer.from(json, 'base64url').toString('utf8')) as T;
-  } catch {
-    return null;
-  }
-}
-
-export function generateSkockoSession(seedId: string) {
+export function createSkockoSecret(seedId: string): SkockoSymbol[] {
   const rng = mulberry32(`skocko:${seedId}`);
-  const secret: SkockoSymbol[] = Array.from(
+  return Array.from(
     { length: 4 },
     () => SKOCKO_SYMBOLS[Math.floor(rng() * SKOCKO_SYMBOLS.length)],
   );
-  const startedAt = Date.now();
-  const sessionToken = signPayload({
-    game: 'skocko',
-    seedId,
-    secret,
-    startedAt,
-  });
-  return {
-    sessionToken,
-    symbols: [...SKOCKO_SYMBOLS],
-    startedAt,
-  };
 }
 
-export function evaluateSkockoGuess(
-  sessionToken: string,
+export function scoreSkockoCombination(
+  secret: SkockoSymbol[],
   guess: SkockoSymbol[],
-  attemptNumber: number,
-) {
-  const decoded = verifyPayload<{
-    game: string;
-    secret: SkockoSymbol[];
-    startedAt: number;
-  }>(sessionToken);
-
-  if (!decoded || decoded.game !== 'skocko') {
-    throw new Error('Nevažeći Skočko session token.');
-  }
+): { exact: number; misplaced: number } {
   if (!Array.isArray(guess) || guess.length !== 4) {
     throw new Error('Kombinacija mora imati tačno 4 simbola.');
   }
@@ -554,7 +549,6 @@ export function evaluateSkockoGuess(
     }
   }
 
-  const secret = decoded.secret;
   let exact = 0;
   const secretRem: (SkockoSymbol | null)[] = [...secret];
   const guessRem: (SkockoSymbol | null)[] = [...guess];
@@ -578,26 +572,16 @@ export function evaluateSkockoGuess(
     }
   }
 
-  const won = exact === 4;
-  const finished = won || attemptNumber >= 6;
-  let points = 0;
-  if (won) {
-    if (attemptNumber <= 2) points = 30;
-    else if (attemptNumber === 3) points = 25;
-    else if (attemptNumber === 4) points = 20;
-    else if (attemptNumber === 5) points = 15;
-    else points = 10;
-  }
+  return { exact, misplaced };
+}
 
-  return {
-    exact,
-    misplaced,
-    won,
-    finished,
-    points,
-    timeMs: Date.now() - decoded.startedAt,
-    solution: finished ? secret : undefined,
-  };
+export function calculateSkockoPoints(won: boolean, attemptNumber: number): number {
+  if (!won) return 0;
+  if (attemptNumber <= 2) return 30;
+  if (attemptNumber === 3) return 25;
+  if (attemptNumber === 4) return 20;
+  if (attemptNumber === 5) return 15;
+  return 10;
 }
 
 // ---------------------------------------------------------------------------
@@ -613,7 +597,6 @@ export function generateAsocijacijeSeed(seedId: string) {
   return {
     setId: set.id,
     title: set.title,
-    // Clues are revealed on demand via server endpoint, never sent upfront
     columnKeys: ['A', 'B', 'V', 'G'] as const,
   };
 }
@@ -621,7 +604,9 @@ export function generateAsocijacijeSeed(seedId: string) {
 export function getAsocijacijeClue(setId: string, col: 'A' | 'B' | 'V' | 'G', rowIdx: number) {
   const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
   if (!set) throw new Error('Nepoznata Asocijacija.');
-  if (rowIdx < 0 || rowIdx > 3) throw new Error('Nevažeće polje.');
+  if (!Number.isInteger(rowIdx) || rowIdx < 0 || rowIdx > 3) {
+    throw new Error('Nevažeće polje.');
+  }
   return set.columns[col].clues[rowIdx];
 }
 
@@ -629,7 +614,7 @@ export function checkAsocijacijeGuess(
   setId: string,
   target: 'A' | 'B' | 'V' | 'G' | 'FINAL',
   guess: string,
-) {
+): { correct: boolean; canonicalAnswer?: string } {
   const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
   if (!set) throw new Error('Nepoznata Asocijacija.');
   const norm = normalizeGuess(guess);
@@ -640,21 +625,6 @@ export function checkAsocijacijeGuess(
     return {
       correct: matched,
       canonicalAnswer: matched ? set.finalAnswers[0] : undefined,
-      fullSolution: matched
-        ? {
-            A: set.columns.A.answers[0],
-            B: set.columns.B.answers[0],
-            V: set.columns.V.answers[0],
-            G: set.columns.G.answers[0],
-            FINAL: set.finalAnswers[0],
-            clues: {
-              A: set.columns.A.clues,
-              B: set.columns.B.clues,
-              V: set.columns.V.clues,
-              G: set.columns.G.clues,
-            },
-          }
-        : undefined,
     };
   }
 
@@ -664,6 +634,37 @@ export function checkAsocijacijeGuess(
     correct: matched,
     canonicalAnswer: matched ? colObj.answers[0] : undefined,
   };
+}
+
+export function calculateAsocijacijePoints(
+  solvedColumns: Record<'A' | 'B' | 'V' | 'G', boolean>,
+  openedCounts: Record<'A' | 'B' | 'V' | 'G', number>,
+  finalSolved: boolean,
+): number {
+  const cols: Array<'A' | 'B' | 'V' | 'G'> = ['A', 'B', 'V', 'G'];
+  let points = 0;
+  let solvedColCount = 0;
+
+  for (const c of cols) {
+    if (solvedColumns[c]) {
+      solvedColCount++;
+      const opened = Math.min(4, Math.max(0, Number(openedCounts[c] ?? 4)));
+      points += 5 + (4 - opened);
+    }
+  }
+
+  if (finalSolved) {
+    const unopenedCols = 4 - solvedColCount;
+    points += 10 + unopenedCols * 2;
+    for (const c of cols) {
+      if (!solvedColumns[c]) {
+        const opened = Math.min(4, Math.max(0, Number(openedCounts[c] ?? 0)));
+        points += 5 + (4 - opened);
+      }
+    }
+  }
+
+  return points;
 }
 
 export function getAsocijacijeRevealAll(setId: string) {
@@ -685,7 +686,7 @@ export function getAsocijacijeRevealAll(setId: string) {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Battle Board Seed Generator
+// Unified Battle Board Seed Generator (never exposes puzzle data upfront)
 // ---------------------------------------------------------------------------
 export function generateBattleBoardsSeed(battleId: string): Array<{
   boardNumber: number;
@@ -699,52 +700,51 @@ export function generateBattleBoardsSeed(battleId: string): Array<{
   return assigned.map((gameType, idx) => {
     const boardNumber = idx + 1;
     const seedKey = `${battleId}_b${boardNumber}`;
-    if (gameType === 'slagalica') {
-      const s = generateSlagalicaSeed(seedKey);
-      return {
-        boardNumber,
-        gameType,
-        gameSeed: { seedKey, letters: s.letters, maxTileLength: s.maxTileLength },
-      };
-    }
-    if (gameType === 'moj_broj') {
-      const s = generateMojBrojSeed(seedKey);
-      return {
-        boardNumber,
-        gameType,
-        gameSeed: { seedKey, target: s.target, numbers: s.numbers },
-      };
-    }
-    if (gameType === 'spojnice') {
-      const s = generateSpojniceSeed(seedKey);
-      return {
-        boardNumber,
-        gameType,
-        gameSeed: { seedKey, ...s },
-      };
-    }
-    if (gameType === 'skocko') {
-      return {
-        boardNumber,
-        gameType,
-        gameSeed: { seedKey },
-      };
-    }
-    const s = generateAsocijacijeSeed(seedKey);
     return {
       boardNumber,
       gameType,
-      gameSeed: { seedKey, ...s },
+      gameSeed: { seedKey },
     };
   });
 }
 
-export function signResultReceipt(payload: {
-  uid: string;
-  gameType: MiniGameType;
-  seedKey: string;
-  points: number;
-  timeMs: number;
-}) {
-  return signPayload({ ...payload, issuedAt: Date.now() });
+// ---------------------------------------------------------------------------
+// Deterministic Rival Simulation (uses Firestore clan studyYear on server)
+// ---------------------------------------------------------------------------
+export function computeDeterministicRivalScore(
+  battleId: string,
+  boardNumber: number,
+  gameType: MiniGameType,
+  rivalYear: StudyYear | number,
+): { points: number; timeMs: number } {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`rival:${battleId}:${boardNumber}:${gameType}`)
+    .digest();
+  const yearBonus = Math.min(6, Math.max(1, Number(rivalYear) || 2));
+
+  const maxMap: Record<MiniGameType, number> = {
+    slagalica: 26,
+    moj_broj: 30,
+    spojnice: 32,
+    skocko: 30,
+    asocijacije: 38,
+  };
+  const maxPts = maxMap[gameType] ?? 30;
+  const ratio = 0.4 + (hash[0] / 255) * 0.42 + yearBonus * 0.015;
+  let points = Math.round(Math.min(maxPts, maxPts * ratio));
+  if (gameType === 'spojnice') {
+    points = Math.min(32, Math.round(points / 4) * 4);
+  } else if (gameType === 'moj_broj') {
+    const tiers = [10, 15, 20, 30];
+    points = tiers[hash[1] % tiers.length];
+  } else if (gameType === 'skocko') {
+    const tiers = [0, 10, 15, 20, 25, 30];
+    points = tiers[1 + (hash[1] % (tiers.length - 1))];
+  } else if (gameType === 'slagalica') {
+    points = Math.max(8, Math.min(28, Math.round(points / 2) * 2));
+  }
+
+  const timeMs = 18000 + hash[2] * 140 + (hash[3] % 900);
+  return { points, timeMs };
 }

@@ -28,7 +28,6 @@ import type {
   CrestConfig,
   FacultyFirestoreState,
   FriendshipDoc,
-  MiniGameType,
   PlayoffTournamentDoc,
   StudyYear,
   UserProfilePublic,
@@ -43,7 +42,7 @@ import {
   fetchOrBuildPlayoffTournament,
   getUserProfile,
   updateClanIdentity,
-  updateUserAvatarAndProgress,
+  updateUserAvatar,
 } from './services/firestoreService';
 import { ClanBattlesAndPlayoffView } from './components/ClanBattlesAndPlayoffView';
 import { CrestBuilderModal } from './components/CrestBuilderModal';
@@ -264,20 +263,17 @@ export default function App() {
     await loadWorldData(profile);
   }
 
-  async function handleRecordPersonalProgress(opts: {
-    addXp: number;
-    gameType?: MiniGameType;
-    score?: number;
-    won?: boolean;
-  }) {
-    if (!profile) return;
-    const updated = await updateUserAvatarAndProgress(profile, opts);
-    setProfile(updated);
-  }
+  const refreshMyProfile = useCallback(async () => {
+    if (!firebaseUser) return;
+    const fresh = await getUserProfile(firebaseUser.uid).catch(() => null);
+    if (fresh) {
+      setProfile(fresh);
+    }
+  }, [firebaseUser]);
 
   async function handleSaveAvatar(avatarConfig: AvatarConfig) {
     if (!profile) return;
-    const updated = await updateUserAvatarAndProgress(profile, { avatarConfig });
+    const updated = await updateUserAvatar(profile, avatarConfig);
     setProfile(updated);
   }
 
@@ -451,14 +447,14 @@ export default function App() {
             onClearPreselected={() => setPreselectedDefender(null)}
             onOpenCrestBuilder={() => setShowCrestModal(true)}
             onRefreshAll={() => loadWorldData(profile)}
-            onRecordPersonalProgress={handleRecordPersonalProgress}
+            onRefreshProfile={refreshMyProfile}
           />
         )}
 
         {activeTab === 'practice' && firebaseUser && profile && (
           <PracticeArenaView
             profile={profile}
-            onRecordPractice={handleRecordPersonalProgress}
+            onRefreshProfile={refreshMyProfile}
           />
         )}
 

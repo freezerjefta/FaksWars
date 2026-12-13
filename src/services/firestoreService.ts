@@ -16,7 +16,6 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
-  calculateBattlePoints,
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
@@ -72,19 +71,6 @@ export async function ensureStarterWorldSeeded(): Promise<void> {
         batch.set(facRef, payload, { merge: true });
       }
       await batch.commit();
-    }
-
-    // Remove any legacy pre-seeded starter clans if present
-    const legacyQuery = query(
-      collection(db, 'clans'),
-      where('isStarterRival', '==', true),
-      limit(30),
-    );
-    const legacySnap = await getDocs(legacyQuery);
-    if (!legacySnap.empty) {
-      const cleanupBatch = writeBatch(db);
-      legacySnap.docs.forEach((d) => cleanupBatch.delete(d.ref));
-      await cleanupBatch.commit();
     }
   } catch (err) {
     console.warn('Faculty catalog seed skipped or deferred:', err);
@@ -152,12 +138,8 @@ export async function completeStudentOnboarding(
   let resultClan: ClanDoc;
 
   const existingData = clanSnap.exists() ? (clanSnap.data() as ClanDoc) : null;
-  const isLegacyStarter = existingData?.isStarterRival === true;
 
-  if (!existingData || isLegacyStarter) {
-    if (isLegacyStarter) {
-      await deleteDoc(clanRef);
-    }
+  if (!existingData) {
     role = 'captain';
     const clanName =
       input.customClanName && input.customClanName.trim().length >= 3
@@ -301,62 +283,17 @@ export async function updateClanIdentity(
   }
 }
 
-export async function updateUserAvatarAndProgress(
+export async function updateUserAvatar(
   profile: UserProfilePublic,
-  patch: {
-    avatarConfig?: AvatarConfig;
-    addXp?: number;
-    gameType?: MiniGameType;
-    score?: number;
-    won?: boolean;
-    achievement?: string;
-  },
+  avatarConfig: AvatarConfig,
 ): Promise<UserProfilePublic> {
-  const today = new Date().toISOString().slice(0, 10);
-  const newXp = profile.xp + (patch.addXp ?? 0);
-  const newLevel = Math.max(1, Math.floor(newXp / 150) + 1);
-
-  let streakDays = profile.streakDays;
-  if (profile.lastActiveDate !== today) {
-    const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-    streakDays = profile.lastActiveDate === yesterday ? profile.streakDays + 1 : 1;
-  }
-
-  const nextStats = { ...profile.gameStats };
-  if (patch.gameType) {
-    const prev = nextStats[patch.gameType];
-    nextStats[patch.gameType] = {
-      played: prev.played + 1,
-      wins: prev.wins + (patch.won ? 1 : 0),
-      losses: prev.losses + (patch.won === false ? 1 : 0),
-      bestScore: Math.max(prev.bestScore, patch.score ?? 0),
-    };
-  }
-
-  const nextAchievements = [...profile.achievements];
-  if (patch.achievement && !nextAchievements.includes(patch.achievement) && nextAchievements.length < 40) {
-    nextAchievements.push(patch.achievement);
-  }
-  if (newLevel >= 3 && !nextAchievements.includes('Veteran Kampusa') && nextAchievements.length < 40) {
-    nextAchievements.push('Veteran Kampusa');
-  }
-
-  const nextAvatar = patch.avatarConfig ?? profile.avatarConfig;
-
   try {
     await updateDoc(doc(db, 'users_public', profile.uid), {
-      level: newLevel,
-      xp: newXp,
-      streakDays,
-      lastActiveDate: today,
-      avatarConfig: nextAvatar,
-      gameStats: nextStats,
-      achievements: nextAchievements,
+      avatarConfig,
       updatedAt: serverTimestamp(),
     });
     await updateDoc(doc(db, 'clans', profile.clanId, 'members', profile.uid), {
-      level: newLevel,
-      avatarConfig: nextAvatar,
+      avatarConfig,
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users_public/${profile.uid}`);
@@ -364,13 +301,7 @@ export async function updateUserAvatarAndProgress(
 
   return {
     ...profile,
-    level: newLevel,
-    xp: newXp,
-    streakDays,
-    lastActiveDate: today,
-    avatarConfig: nextAvatar,
-    gameStats: nextStats,
-    achievements: nextAchievements,
+    avatarConfig,
   };
 }
 
@@ -580,27 +511,6 @@ export async function createClanBattleChallenge(params: {
     for (const b of boards) {
       const cSlot = challengerLineup[b.boardNumber - 1];
       const dSlot = defenderLineup[b.boardNumber - 1];
-      let dPts = 0;
-      let dTime = 0;
-      let status: BattleBoardDoc['status'] = 'pending';
-
-      if (isRivalSim) {
-        const sim = await apiFetch<{ points: number; timeMs: number }>(
-          '/api/battle/simulate-rival-board',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              battleId,
-              boardNumber: b.boardNumber,
-              gameType: b.gameType,
-              rivalYear: defenderClan.studyYear,
-            }),
-          },
-        );
-        dPts = sim.points;
-        dTime = sim.timeMs;
-        status = 'defender_done';
-      }
 
       await setDoc(doc(db, 'clan_battles', battleId, 'boards', String(b.boardNumber)), {
         boardNumber: b.boardNumber,
@@ -612,11 +522,18 @@ export async function createClanBattleChallenge(params: {
         defenderUsername: dSlot?.username ?? 'Čeka se postava',
         challengerPoints: 0,
         challengerTimeMs: 0,
-        defenderPoints: dPts,
-        defenderTimeMs: dTime,
+        defenderPoints: 0,
+        defenderTimeMs: 0,
         winnerSide: 'pending',
-        status,
+        status: 'pending',
         updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (isRivalSim) {
+      await apiFetch<{ updatedBoards: number[] }>('/api/battle/simulate-rival-board', {
+        method: 'POST',
+        body: JSON.stringify({ battleId }),
       });
     }
   } catch (error) {
@@ -627,162 +544,36 @@ export async function createClanBattleChallenge(params: {
 }
 
 export async function acceptClanBattleChallenge(
-  battle: ClanBattleDoc,
+  battleId: string,
   defenderLineup: BattleLineupSlot[],
 ): Promise<void> {
-  const mergedParticipants = Array.from(
-    new Set([...battle.participantUids, ...defenderLineup.map((s) => s.uid)]),
-  ).slice(0, 12);
-
-  try {
-    await updateDoc(doc(db, 'clan_battles', battle.id), {
-      defenderLineup,
-      participantUids: mergedParticipants,
-      status: 'active',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `clan_battles/${battle.id}`);
-  }
+  await apiFetch<{ ok: boolean }>('/api/battle/accept', {
+    method: 'POST',
+    body: JSON.stringify({ battleId, defenderLineup }),
+  });
 }
 
 export async function submitBattleBoardScore(params: {
+  battleId: string;
+  boardNumber: number;
+  sessionId: string;
+}): Promise<{
   battle: ClanBattleDoc;
   board: BattleBoardDoc;
-  side: 'challenger' | 'defender';
+  wonBoard?: boolean;
   points: number;
   timeMs: number;
-}): Promise<{ battle: ClanBattleDoc; board: BattleBoardDoc }> {
-  const { battle, board, side, points, timeMs } = params;
-  const boardRef = doc(db, 'clan_battles', battle.id, 'boards', String(board.boardNumber));
-
-  const nextChallengerPts = side === 'challenger' ? points : board.challengerPoints;
-  const nextChallengerTime = side === 'challenger' ? timeMs : board.challengerTimeMs;
-  const nextDefenderPts = side === 'defender' ? points : board.defenderPoints;
-  const nextDefenderTime = side === 'defender' ? timeMs : board.defenderTimeMs;
-
-  const bothDone =
-    (side === 'challenger' && (board.status === 'defender_done' || battle.isRivalSimulation)) ||
-    (side === 'defender' && board.status === 'challenger_done');
-
-  let winnerSide: BattleBoardDoc['winnerSide'] = 'pending';
-  let nextStatus: BattleBoardDoc['status'] =
-    side === 'challenger' ? 'challenger_done' : 'defender_done';
-
-  if (bothDone) {
-    nextStatus = 'resolved';
-    if (nextChallengerPts > nextDefenderPts) {
-      winnerSide = 'challenger';
-    } else if (nextDefenderPts > nextChallengerPts) {
-      winnerSide = 'defender';
-    } else {
-      // Exact tiebreaker in ms (faster confirmation wins!)
-      winnerSide = nextChallengerTime <= nextDefenderTime ? 'challenger' : 'defender';
-    }
-  }
-
-  try {
-    await updateDoc(boardRef, {
-      challengerPoints: nextChallengerPts,
-      challengerTimeMs: nextChallengerTime,
-      defenderPoints: nextDefenderPts,
-      defenderTimeMs: nextDefenderTime,
-      winnerSide,
-      status: nextStatus,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.UPDATE,
-      `clan_battles/${battle.id}/boards/${board.boardNumber}`,
-    );
-  }
-
-  // Recalculate battle aggregate
-  const allBoards = await fetchBattleBoards(battle.id);
-  let cScore = 0;
-  let dScore = 0;
-  for (const b of allBoards) {
-    if (b.winnerSide === 'challenger') cScore++;
-    if (b.winnerSide === 'defender') dScore++;
-  }
-
-  let battleStatus: ClanBattleDoc['status'] = battle.status;
-  let winnerClanId = battle.winnerClanId;
-  let pointsAwarded = battle.pointsAwarded;
-
-  if (cScore >= 3 || dScore >= 3) {
-    battleStatus = 'completed';
-    const challengerWon = cScore >= 3;
-    winnerClanId = challengerWon ? battle.challengerClanId : battle.defenderClanId;
-    const loserClanId = challengerWon ? battle.defenderClanId : battle.challengerClanId;
-    const winnerYear = challengerWon ? battle.challengerYear : battle.defenderYear;
-    const loserYear = challengerWon ? battle.defenderYear : battle.challengerYear;
-    pointsAwarded = calculateBattlePoints(winnerYear, loserYear);
-
-    try {
-      await updateDoc(doc(db, 'clan_battles', battle.id), {
-        challengerScore: cScore,
-        defenderScore: dScore,
-        winnerClanId,
-        pointsAwarded,
-        status: 'completed',
-        updatedAt: serverTimestamp(),
-      });
-
-      const winSnap = await getDoc(doc(db, 'clans', winnerClanId));
-      const loseSnap = await getDoc(doc(db, 'clans', loserClanId));
-      if (winSnap.exists()) {
-        const w = winSnap.data() as ClanDoc;
-        await updateDoc(doc(db, 'clans', winnerClanId), {
-          points: w.points + pointsAwarded,
-          wins: w.wins + 1,
-          updatedAt: serverTimestamp(),
-        });
-      }
-      if (loseSnap.exists()) {
-        const l = loseSnap.data() as ClanDoc;
-        await updateDoc(doc(db, 'clans', loserClanId), {
-          points: Math.max(0, l.points - 15),
-          losses: l.losses + 1,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `clan_battles/${battle.id}`);
-    }
-  } else {
-    try {
-      await updateDoc(doc(db, 'clan_battles', battle.id), {
-        challengerScore: cScore,
-        defenderScore: dScore,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `clan_battles/${battle.id}`);
-    }
-  }
-
-  return {
-    battle: {
-      ...battle,
-      challengerScore: cScore,
-      defenderScore: dScore,
-      winnerClanId,
-      pointsAwarded,
-      status: battleStatus,
-    },
-    board: {
-      ...board,
-      challengerPoints: nextChallengerPts,
-      challengerTimeMs: nextChallengerTime,
-      defenderPoints: nextDefenderPts,
-      defenderTimeMs: nextDefenderTime,
-      winnerSide,
-      status: nextStatus,
-    },
-  };
+}> {
+  return apiFetch<{
+    battle: ClanBattleDoc;
+    board: BattleBoardDoc;
+    wonBoard?: boolean;
+    points: number;
+    timeMs: number;
+  }>('/api/battle/submit-board', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -905,125 +696,20 @@ export async function fetchOrBuildPlayoffTournament(
 
   if (auth.currentUser) {
     try {
-      await setDoc(ref, {
-        ...initial,
-        updatedAt: serverTimestamp(),
+      const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/ensure', {
+        method: 'POST',
       });
+      return res.tournament;
     } catch {
-      // Ignore if visitor lacks verified token
+      // Fall through to read-only local representation if server ensure fails
     }
   }
   return initial;
 }
 
-export async function advancePlayoffRound(
-  tournament: PlayoffTournamentDoc,
-  clans: ClanDoc[],
-): Promise<PlayoffTournamentDoc> {
-  const nextMatches = tournament.matches.map((m) => ({ ...m }));
-  let nextStatus = tournament.status;
-  let championClanId = tournament.championClanId;
-  let championClanName = tournament.championClanName;
-  let championFacultyId = tournament.championFacultyId;
-
-  const pickWinner = (m: PlayoffMatchEntry) => {
-    const cA = clans.find((c) => c.id === m.clanAId);
-    const cB = clans.find((c) => c.id === m.clanBId);
-    const wA = (cA?.points ?? 300) + Math.random() * 140;
-    const wB = (cB?.points ?? 300) + Math.random() * 140;
-    const aWins = wA >= wB;
-    m.scoreA = aWins ? 3 : Math.random() > 0.5 ? 2 : 1;
-    m.scoreB = aWins ? (Math.random() > 0.5 ? 2 : 1) : 3;
-    m.winnerClanId = aWins ? m.clanAId : m.clanBId;
-    m.status = 'completed';
-    return aWins
-      ? { id: m.clanAId, name: m.clanAName, fac: m.clanAFaculty }
-      : { id: m.clanBId, name: m.clanBName, fac: m.clanBFaculty };
-  };
-
-  const qfs = nextMatches.filter((m) => m.round === 'quarterfinal');
-  const sfs = nextMatches.filter((m) => m.round === 'semifinal');
-  const fin = nextMatches.find((m) => m.round === 'final');
-
-  if (qfs.some((m) => m.status !== 'completed')) {
-    const winners = qfs.map((m) => (m.status === 'completed' ? { id: m.winnerClanId, name: m.winnerClanId === m.clanAId ? m.clanAName : m.clanBName, fac: m.winnerClanId === m.clanAId ? m.clanAFaculty : m.clanBFaculty } : pickWinner(m)));
-    if (sfs[0]) {
-      sfs[0].clanAId = winners[0].id;
-      sfs[0].clanAName = winners[0].name;
-      sfs[0].clanAFaculty = winners[0].fac;
-      sfs[0].clanBId = winners[1].id;
-      sfs[0].clanBName = winners[1].name;
-      sfs[0].clanBFaculty = winners[1].fac;
-      sfs[0].status = 'live';
-    }
-    if (sfs[1]) {
-      sfs[1].clanAId = winners[2].id;
-      sfs[1].clanAName = winners[2].name;
-      sfs[1].clanAFaculty = winners[2].fac;
-      sfs[1].clanBId = winners[3].id;
-      sfs[1].clanBName = winners[3].name;
-      sfs[1].clanBFaculty = winners[3].fac;
-      sfs[1].status = 'live';
-    }
-    nextStatus = 'semifinals';
-  } else if (sfs.some((m) => m.status !== 'completed')) {
-    const winners = sfs.map((m) => (m.status === 'completed' ? { id: m.winnerClanId, name: m.winnerClanId === m.clanAId ? m.clanAName : m.clanBName, fac: m.winnerClanId === m.clanAId ? m.clanAFaculty : m.clanBFaculty } : pickWinner(m)));
-    if (fin) {
-      fin.clanAId = winners[0].id;
-      fin.clanAName = winners[0].name;
-      fin.clanAFaculty = winners[0].fac;
-      fin.clanBId = winners[1].id;
-      fin.clanBName = winners[1].name;
-      fin.clanBFaculty = winners[1].fac;
-      fin.status = 'live';
-    }
-    nextStatus = 'finals';
-  } else if (fin && fin.status !== 'completed') {
-    const champ = pickWinner(fin);
-    championClanId = champ.id;
-    championClanName = champ.name;
-    championFacultyId = champ.fac.toLowerCase();
-    nextStatus = 'completed';
-
-    // Grant Golden Crown on Novi Sad Map to champion faculty!
-    const facMatch = NOVI_SAD_FACULTIES.find(
-      (f) => f.id === championFacultyId || f.shortName.toLowerCase() === champ.fac.toLowerCase(),
-    );
-    if (facMatch) {
-      championFacultyId = facMatch.id;
-      try {
-        await updateDoc(doc(db, 'faculties', facMatch.id), {
-          topClanId: champ.id,
-          topClanName: champ.name,
-          currentCrownUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
-        });
-      } catch {
-        // Ignore if not signed in
-      }
-    }
-  }
-
-  const updated: PlayoffTournamentDoc = {
-    ...tournament,
-    status: nextStatus,
-    championClanId,
-    championClanName,
-    championFacultyId,
-    matches: nextMatches,
-  };
-
-  try {
-    await updateDoc(doc(db, 'playoff_tournaments', tournament.id), {
-      status: nextStatus,
-      championClanId,
-      championClanName,
-      championFacultyId,
-      matches: nextMatches,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `playoff_tournaments/${tournament.id}`);
-  }
-
-  return updated;
+export async function advancePlayoffRound(): Promise<PlayoffTournamentDoc> {
+  const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/advance', {
+    method: 'POST',
+  });
+  return res.tournament;
 }

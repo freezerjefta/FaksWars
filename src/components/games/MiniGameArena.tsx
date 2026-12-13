@@ -9,11 +9,18 @@ import { SkockoGame } from './SkockoGame';
 import { SlagalicaGame } from './SlagalicaGame';
 import { SpojniceGame } from './SpojniceGame';
 
+export interface GameFinishResult {
+  sessionId: string;
+  points: number;
+  timeMs: number;
+  summary: string;
+}
+
 interface Props {
   gameType: MiniGameType;
-  seedKey: string;
+  battleContext?: { battleId: string; boardNumber: number };
   contextTitle: string;
-  onFinish: (result: { points: number; timeMs: number; summary: string }) => Promise<void> | void;
+  onFinish: (result: GameFinishResult) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -21,17 +28,16 @@ type ArenaPhase = 'TITLE_MENU' | 'PLAYING' | 'ROUND_SUMMARY';
 
 export function MiniGameArena({
   gameType,
-  seedKey,
+  battleContext,
   contextTitle,
   onFinish,
   onClose,
 }: Props) {
   const [phase, setPhase] = useState<ArenaPhase>('TITLE_MENU');
   const [muted, setMuted] = useState(soundFx.muted);
-  const [result, setResult] = useState<{ points: number; timeMs: number; summary: string } | null>(
-    null,
-  );
+  const [result, setResult] = useState<GameFinishResult | null>(null);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
 
   const meta = MINI_GAME_META[gameType];
 
@@ -40,12 +46,15 @@ export function MiniGameArena({
     setMuted(soundFx.muted);
   }
 
-  async function handleGameComplete(res: { points: number; timeMs: number; summary: string }) {
+  async function handleGameComplete(res: GameFinishResult) {
     setResult(res);
     setPhase('ROUND_SUMMARY');
     setSaving(true);
+    setSaveError('');
     try {
       await onFinish(res);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Greška pri upisu rezultata.');
     } finally {
       setSaving(false);
     }
@@ -69,16 +78,14 @@ export function MiniGameArena({
             >
               {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
             </button>
-            {phase !== 'PLAYING' && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5C442E] hover:text-[#2A1D12] hover:bg-[#DFCCA8] transition-colors"
-                aria-label="Zatvori arenu"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#5C442E] hover:text-[#2A1D12] hover:bg-[#DFCCA8] transition-colors"
+              aria-label="Zatvori arenu"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
         </div>
 
@@ -111,19 +118,19 @@ export function MiniGameArena({
           {phase === 'PLAYING' && (
             <>
               {gameType === 'slagalica' && (
-                <SlagalicaGame seedKey={seedKey} onComplete={handleGameComplete} />
+                <SlagalicaGame battleContext={battleContext} onComplete={handleGameComplete} />
               )}
               {gameType === 'moj_broj' && (
-                <MojBrojGame seedKey={seedKey} onComplete={handleGameComplete} />
+                <MojBrojGame battleContext={battleContext} onComplete={handleGameComplete} />
               )}
               {gameType === 'spojnice' && (
-                <SpojniceGame seedKey={seedKey} onComplete={handleGameComplete} />
+                <SpojniceGame battleContext={battleContext} onComplete={handleGameComplete} />
               )}
               {gameType === 'skocko' && (
-                <SkockoGame seedKey={seedKey} onComplete={handleGameComplete} />
+                <SkockoGame battleContext={battleContext} onComplete={handleGameComplete} />
               )}
               {gameType === 'asocijacije' && (
-                <AsocijacijeGame seedKey={seedKey} onComplete={handleGameComplete} />
+                <AsocijacijeGame battleContext={battleContext} onComplete={handleGameComplete} />
               )}
             </>
           )}
@@ -141,6 +148,9 @@ export function MiniGameArena({
                   Vreme potvrde: {(result.timeMs / 1000).toFixed(2)}s
                 </div>
                 <p className="text-sm text-[#4F3B27] pt-2">{result.summary}</p>
+                {saveError && (
+                  <p className="text-xs text-[#9E2A2B] font-semibold pt-2">{saveError}</p>
+                )}
               </div>
               <button
                 type="button"
