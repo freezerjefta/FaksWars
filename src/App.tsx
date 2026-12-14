@@ -20,7 +20,11 @@ import {
   X,
 } from 'lucide-react';
 import { auth } from './firebase';
-import { NOVI_SAD_FACULTIES } from '../shared/noviSadData';
+import {
+  DEFAULT_CREST_CONFIG,
+  NOVI_SAD_DEPARTMENTS,
+  NOVI_SAD_FACULTIES,
+} from '../shared/noviSadData';
 import type {
   AvatarConfig,
   ClanBattleDoc,
@@ -37,10 +41,12 @@ import {
   ensureStarterWorldSeeded,
   fetchAllClans,
   fetchAllFaculties,
+  fetchClanById,
   fetchFacultyBattles,
   fetchMyFriendships,
   fetchOrBuildPlayoffTournament,
   getUserProfile,
+  joinMyClanOnServer,
   updateClanIdentity,
   updateUserAvatar,
 } from './services/firestoreService';
@@ -132,16 +138,47 @@ export default function App() {
     }
   }
 
+  const [clanSyncError, setClanSyncError] = useState('');
+
   const loadWorldData = useCallback(async (userProfile: UserProfilePublic | null) => {
     try {
       const [fetchedClans, fetchedFacs] = await Promise.all([
         fetchAllClans(),
         fetchAllFaculties(),
       ]);
-      setClans(fetchedClans);
+
+      let mergedClans = fetchedClans;
+      if (userProfile) {
+        let userClan = mergedClans.find((c) => c.id === userProfile.clanId) ?? null;
+        if (!userClan) {
+          userClan = await fetchClanById(userProfile.clanId).catch(() => null);
+        }
+        if (!userClan) {
+          try {
+            const joined = await joinMyClanOnServer();
+            userClan = joined.clan;
+            setClanSyncError('');
+          } catch (syncErr) {
+            setClanSyncError(
+              syncErr instanceof Error
+                ? syncErr.message
+                : 'Sinhronizacija klana sa serverom nije uspela.',
+            );
+          }
+        } else {
+          setClanSyncError('');
+        }
+        if (userClan && !mergedClans.some((c) => c.id === userClan.id)) {
+          mergedClans = [userClan, ...mergedClans];
+        }
+      } else {
+        setClanSyncError('');
+      }
+
+      setClans(mergedClans);
       setFacultyStates(fetchedFacs);
 
-      const po = await fetchOrBuildPlayoffTournament(fetchedClans);
+      const po = await fetchOrBuildPlayoffTournament(mergedClans);
       setPlayoff(po);
 
       if (userProfile) {
@@ -273,6 +310,27 @@ export default function App() {
   }
 
   const myClan = clans.find((c) => c.id === profile?.clanId) ?? null;
+
+  const fallbackProfileClan: ClanDoc | null = profile
+    ? (() => {
+        const dept = NOVI_SAD_DEPARTMENTS.find((d) => d.id === profile.departmentId);
+        return {
+          id: profile.clanId,
+          facultyId: profile.facultyId,
+          departmentId: profile.departmentId,
+          departmentName: dept?.name ?? profile.departmentId,
+          studyYear: profile.studyYear,
+          name: dept ? `${dept.shortCode} Legija` : 'Studentski klan',
+          crestConfig: DEFAULT_CREST_CONFIG,
+          points: 0,
+          wins: 0,
+          losses: 0,
+          memberCount: 1,
+          captainId: profile.uid,
+          isStarterRival: false,
+        };
+      })()
+    : null;
 
   async function handleSaveCrest(name: string, crestConfig: CrestConfig) {
     if (!myClan) return;
@@ -452,6 +510,25 @@ export default function App() {
             </div>
           )}
 
+        {(activeTab === 'battles' || activeTab === 'practice' || activeTab === 'profile') &&
+          firebaseUser &&
+          !profileLoading &&
+          !profile && (
+            <div className="max-w-lg mx-auto my-12 bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-8 text-center space-y-4 shadow-[0_6px_24px_rgba(42,29,18,0.1)]">
+              <h2 className="text-xl font-bold text-[#2A1D12]">Studentski profil još nije završen</h2>
+              <p className="text-sm text-[#5C442E]">
+                Izaberi svoj fakultet, smer i korisničko ime da bi otključao profil, trening i bitke.
+              </p>
+              <button
+                type="button"
+                onClick={() => setNeedsOnboarding(true)}
+                className="px-5 py-2.5 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-sm font-semibold transition-colors"
+              >
+                Podesi profil
+              </button>
+            </div>
+          )}
+
         {activeTab === 'battles' && firebaseUser && profile && myClan && (
           <ClanBattlesAndPlayoffView
             profile={profile}
@@ -467,6 +544,22 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'battles' && firebaseUser && profile && !myClan && (
+          <div className="max-w-lg mx-auto my-12 bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-8 text-center space-y-4 shadow-[0_6px_24px_rgba(42,29,18,0.1)]">
+            <h2 className="text-xl font-bold text-[#2A1D12]">Klan još nije povezan sa serverom</h2>
+            <p className="text-sm text-[#5C442E]">
+              {clanSyncError || 'Učitavanje ili završavanje članstva u klanu nije uspelo.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => loadWorldData(profile)}
+              className="px-5 py-2.5 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-sm font-semibold transition-colors"
+            >
+              Pokušaj ponovo
+            </button>
+          </div>
+        )}
+
         {activeTab === 'practice' && firebaseUser && profile && (
           <PracticeArenaView
             profile={profile}
@@ -474,18 +567,34 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'profile' && firebaseUser && profile && myClan && (
-          <ProfileAndFriendsView
-            profile={profile}
-            clan={myClan}
-            allClans={clans}
-            friendships={friendships}
-            onRefreshFriends={async () => {
-              const f = await fetchMyFriendships(profile.uid);
-              setFriendships(f);
-            }}
-            onSaveAvatar={handleSaveAvatar}
-          />
+        {activeTab === 'profile' && firebaseUser && profile && (myClan || fallbackProfileClan) && (
+          <div className="space-y-4">
+            {!myClan && clanSyncError && (
+              <div className="px-4 py-3 rounded-xl bg-[#FBF3E4] border border-[#9E2A2B]/60 text-xs text-[#7F1D1D] flex flex-wrap items-center justify-between gap-3">
+                <span>
+                  Članstvo u klanu još nije potvrđeno na serveru: {clanSyncError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => loadWorldData(profile)}
+                  className="px-3 py-1.5 rounded-lg bg-[#9E2A2B] text-[#FAF3E6] font-semibold hover:bg-[#822021] transition-colors"
+                >
+                  Poveži klan
+                </button>
+              </div>
+            )}
+            <ProfileAndFriendsView
+              profile={profile}
+              clan={(myClan ?? fallbackProfileClan)!}
+              allClans={clans}
+              friendships={friendships}
+              onRefreshFriends={async () => {
+                const f = await fetchMyFriendships(profile.uid);
+                setFriendships(f);
+              }}
+              onSaveAvatar={handleSaveAvatar}
+            />
+          </div>
         )}
       </main>
 

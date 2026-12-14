@@ -160,6 +160,22 @@ export async function fetchAllClans(): Promise<ClanDoc[]> {
   }
 }
 
+export async function fetchClanById(clanId: string): Promise<ClanDoc | null> {
+  try {
+    const snap = await getDoc(doc(db, 'clans', clanId));
+    return snap.exists() ? (snap.data() as ClanDoc) : null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, `clans/${clanId}`);
+  }
+}
+
+export async function joinMyClanOnServer(): Promise<{ clan: ClanDoc; role: 'captain' | 'member' }> {
+  return apiFetch<{ clan: ClanDoc; role: 'captain' | 'member' }>('/api/clan/join', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 export async function fetchAllFaculties(): Promise<FacultyFirestoreState[]> {
   try {
     const q = query(collection(db, 'faculties'), limit(20));
