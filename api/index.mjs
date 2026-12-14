@@ -1,6 +1,3 @@
-// server/vercelHandler.ts
-import "dotenv/config";
-
 // server/app.ts
 import crypto3 from "node:crypto";
 import express from "express";
@@ -3424,11 +3421,17 @@ function createApiApp(options) {
       sendError(res, err, "Gre\u0161ka pri zavr\u0161etku Asocijacija.");
     }
   });
+  app.use(
+    (err, _req, res, _next) => {
+      const status = typeof err === "object" && err !== null && "status" in err && typeof err.status === "number" ? err.status : 500;
+      const message = err instanceof Error && err.message ? err.message : "Neo\u010Dekivana gre\u0161ka na serveru.";
+      res.status(status).json({ error: message });
+    }
+  );
   return app;
 }
 
-// server/firebaseAdmin.ts
-import "dotenv/config";
+// server/firebaseAdminCore.ts
 import {
   applicationDefault,
   cert,
@@ -3453,39 +3456,93 @@ var firebase_applet_config_default = {
   recaptchaSiteKey: ""
 };
 
-// server/firebaseAdmin.ts
+// server/firebaseAdminCore.ts
 var EXPECTED_PROJECT_ID = "fakswars-ns";
 if (firebase_applet_config_default.projectId !== EXPECTED_PROJECT_ID) {
   throw new Error(
     `O\u010Dekivani Firebase projectId u firebase-applet-config.json je "${EXPECTED_PROJECT_ID}", a prona\u0111en je "${firebase_applet_config_default.projectId}".`
   );
 }
+function parseServiceAccountJson(rawInput) {
+  let candidate = rawInput.trim();
+  if (candidate.startsWith('"') && candidate.endsWith('"') || candidate.startsWith("'") && candidate.endsWith("'")) {
+    const inner = candidate.slice(1, -1).trim();
+    if (inner.startsWith("{") || inner.startsWith('{\\"')) {
+      candidate = inner;
+    }
+  }
+  if (candidate.startsWith("{") === false && candidate.includes("eyJ")) {
+    try {
+      const decoded = Buffer.from(candidate, "base64").toString("utf8").trim();
+      if (decoded.startsWith("{")) {
+        candidate = decoded;
+      }
+    } catch {
+    }
+  }
+  const attempts = [candidate];
+  if (candidate.includes('\\"')) {
+    attempts.push(candidate.replace(/\\"/g, '"'));
+  }
+  attempts.push(candidate.replace(/\r\n/g, "\\n").replace(/\n/g, "\\n"));
+  for (const attempt of attempts) {
+    try {
+      const parsed = JSON.parse(attempt);
+      if (typeof parsed === "string") {
+        const nested = JSON.parse(parsed);
+        if (nested && typeof nested === "object") return nested;
+      }
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  throw new Error(
+    "FIREBASE_SERVICE_ACCOUNT nije validan JSON. Kopiraj ceo sadr\u017Eaj .json klju\u010Da od { do }."
+  );
+}
 function resolveAdminCredential(env = process.env) {
   const rawJson = env.FIREBASE_SERVICE_ACCOUNT?.trim();
   if (rawJson) {
-    const parsed = JSON.parse(rawJson);
+    const parsed = parseServiceAccountJson(rawJson);
     const keyProjectId = parsed.project_id ?? parsed.projectId;
     if (keyProjectId && keyProjectId !== EXPECTED_PROJECT_ID) {
       throw new Error(
         `FIREBASE_SERVICE_ACCOUNT pripada projektu "${keyProjectId}", a o\u010Dekuje se "${EXPECTED_PROJECT_ID}".`
       );
     }
+    const clientEmail = (parsed.client_email ?? parsed.clientEmail ?? "").trim();
+    const privateKey = (parsed.private_key ?? parsed.privateKey ?? "").replace(/\\n/g, "\n");
+    if (!clientEmail || !privateKey) {
+      throw new Error(
+        "FIREBASE_SERVICE_ACCOUNT nema polja client_email ili private_key. Proveri da li je kopiran ceo JSON klju\u010D."
+      );
+    }
     const account = {
       projectId: EXPECTED_PROJECT_ID,
-      clientEmail: parsed.client_email ?? parsed.clientEmail ?? "",
-      privateKey: (parsed.private_key ?? parsed.privateKey ?? "").replace(/\\n/g, "\n")
+      clientEmail,
+      privateKey
     };
     return cert(account);
   }
+  if (env.VERCEL === "1") {
+    throw new Error(
+      "FIREBASE_SERVICE_ACCOUNT nije pode\u0161en u Vercel Environment Variables (ili je potreban Redeploy nakon dodavanja)."
+    );
+  }
   return applicationDefault();
 }
-var adminApp = getApps().length ? getApp() : initializeApp({
-  credential: resolveAdminCredential(),
-  projectId: EXPECTED_PROJECT_ID
-});
-var adminAuth = getAuth(adminApp);
-var dbId = firebase_applet_config_default.firestoreDatabaseId;
-var adminDb = dbId && dbId !== "(default)" ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+function initFirebaseAdmin(env = process.env) {
+  const adminApp = getApps().length ? getApp() : initializeApp({
+    credential: resolveAdminCredential(env),
+    projectId: EXPECTED_PROJECT_ID
+  });
+  const adminAuth = getAuth(adminApp);
+  const dbId = firebase_applet_config_default.firestoreDatabaseId;
+  const adminDb = dbId && dbId !== "(default)" ? getFirestore(adminApp, dbId) : getFirestore(adminApp);
+  return { adminApp, adminAuth, adminDb };
+}
 
 // server/vercelHandler.ts
 var cachedApp = null;
@@ -3500,9 +3557,15 @@ function normalizeVercelApiUrl(rawUrl) {
   }
   return rawUrl || "/api";
 }
+function sendNodeJson(res, status, payload) {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(payload));
+}
 function getApp2() {
   if (cachedApp) return cachedApp;
   getGameHmacSecret();
+  const { adminAuth, adminDb } = initFirebaseAdmin();
   cachedApp = createApiApp({
     auth: {
       async verifyIdToken(token) {
@@ -3518,11 +3581,37 @@ function getApp2() {
   });
   return cachedApp;
 }
+function buildHealthSnapshot() {
+  let hmacError = null;
+  let firebaseError = null;
+  try {
+    getGameHmacSecret();
+  } catch (err) {
+    hmacError = err instanceof Error ? err.message : "HMAC error";
+  }
+  try {
+    initFirebaseAdmin();
+  } catch (err) {
+    firebaseError = err instanceof Error ? err.message : "Firebase Admin error";
+  }
+  return {
+    ok: !hmacError && !firebaseError,
+    vercel: process.env.VERCEL === "1",
+    hasHmacSecret: Boolean(process.env.GAME_HMAC_SECRET?.trim()),
+    hasServiceAccount: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT?.trim()),
+    hmacError,
+    firebaseError
+  };
+}
 function handler(req, res) {
   try {
-    req.url = normalizeVercelApiUrl(req.url);
-    const reqWithBodyFlag = req;
-    if (req.body !== void 0 && !reqWithBodyFlag._body) {
+    req.url = normalizeVercelApiUrl(req.url || "/api");
+    if (req.method === "GET" && req.url.split("?")[0] === "/api/health") {
+      const health = buildHealthSnapshot();
+      sendNodeJson(res, health.ok ? 200 : 500, health);
+      return;
+    }
+    if (req.body !== void 0 && !req._body) {
       if (typeof req.body === "string" && req.headers["content-type"]?.includes("application/json")) {
         try {
           req.body = JSON.parse(req.body);
@@ -3530,14 +3619,14 @@ function handler(req, res) {
         }
       }
       if (typeof req.body === "object" && req.body !== null) {
-        reqWithBodyFlag._body = true;
+        req._body = true;
       }
     }
     const app = getApp2();
     return app(req, res);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Gre\u0161ka pri inicijalizaciji servera.";
-    res.status(500).json({ error: message });
+    sendNodeJson(res, 500, { error: message });
   }
 }
 export {

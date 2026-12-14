@@ -1179,5 +1179,27 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
   });
 
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Neočekivana greška na serveru.';
+      res.status(status).json({ error: message });
+    },
+  );
+
   return app;
 }

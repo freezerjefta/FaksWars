@@ -1,7 +1,7 @@
-import 'dotenv/config';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Express, Request, Response } from 'express';
 import { createApiApp } from './app.ts';
-import { adminAuth, adminDb } from './firebaseAdmin.ts';
+import { initFirebaseAdmin } from './firebaseAdminCore.ts';
 import { getGameHmacSecret } from './gameEngine.ts';
 import { createFirestoreStore } from './store.ts';
 
@@ -19,10 +19,17 @@ export function normalizeVercelApiUrl(rawUrl: string): string {
   return rawUrl || '/api';
 }
 
+function sendNodeJson(res: ServerResponse, status: number, payload: unknown) {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
 function getApp(): Express {
   if (cachedApp) return cachedApp;
 
   getGameHmacSecret();
+  const { adminAuth, adminDb } = initFirebaseAdmin();
 
   cachedApp = createApiApp({
     auth: {
@@ -41,13 +48,49 @@ function getApp(): Express {
   return cachedApp;
 }
 
-export default function handler(req: Request, res: Response) {
+function buildHealthSnapshot() {
+  let hmacError: string | null = null;
+  let firebaseError: string | null = null;
+
   try {
-    req.url = normalizeVercelApiUrl(req.url);
+    getGameHmacSecret();
+  } catch (err) {
+    hmacError = err instanceof Error ? err.message : 'HMAC error';
+  }
+
+  try {
+    initFirebaseAdmin();
+  } catch (err) {
+    firebaseError = err instanceof Error ? err.message : 'Firebase Admin error';
+  }
+
+  return {
+    ok: !hmacError && !firebaseError,
+    vercel: process.env.VERCEL === '1',
+    hasHmacSecret: Boolean(process.env.GAME_HMAC_SECRET?.trim()),
+    hasServiceAccount: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT?.trim()),
+    hmacError,
+    firebaseError,
+  };
+}
+
+type VercelIncoming = IncomingMessage & {
+  body?: unknown;
+  _body?: boolean;
+};
+
+export default function handler(req: VercelIncoming, res: ServerResponse) {
+  try {
+    req.url = normalizeVercelApiUrl(req.url || '/api');
+
+    if (req.method === 'GET' && req.url.split('?')[0] === '/api/health') {
+      const health = buildHealthSnapshot();
+      sendNodeJson(res, health.ok ? 200 : 500, health);
+      return;
+    }
 
     // Handle pre-parsed body in Vercel Node runtime so express.json() doesn't re-read a drained stream
-    const reqWithBodyFlag = req as Request & { _body?: boolean };
-    if (req.body !== undefined && !reqWithBodyFlag._body) {
+    if (req.body !== undefined && !req._body) {
       if (typeof req.body === 'string' && req.headers['content-type']?.includes('application/json')) {
         try {
           req.body = JSON.parse(req.body);
@@ -56,15 +99,15 @@ export default function handler(req: Request, res: Response) {
         }
       }
       if (typeof req.body === 'object' && req.body !== null) {
-        reqWithBodyFlag._body = true;
+        req._body = true;
       }
     }
 
     const app = getApp();
-    return app(req, res);
+    return app(req as unknown as Request, res as unknown as Response);
   } catch (err) {
     const message =
       err instanceof Error ? err.message : 'Greška pri inicijalizaciji servera.';
-    res.status(500).json({ error: message });
+    sendNodeJson(res, 500, { error: message });
   }
 }
