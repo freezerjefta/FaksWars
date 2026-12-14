@@ -140,9 +140,7 @@ export function ClanBattlesAndPlayoffView({
     try {
       const lineup = buildDefaultLineup();
       const created = await createClanBattleChallenge({
-        myProfile: profile,
-        myClan,
-        defenderClan: chosenDefender,
+        defenderClanId: chosenDefender.id,
         challengerLineup: lineup,
       });
       onClearPreselected();

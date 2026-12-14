@@ -100,7 +100,7 @@ export function MiniGameArena({
                 <p className="text-sm text-[#4F3B27] leading-relaxed">{meta.subtitle}</p>
               </div>
               <p className="text-xs text-[#6A5037]">
-                Vreme potvrde meri se u milisekundama na serveru radi rešavanja eventualnog izjednačenja na tabli.
+                Vreme potvrde meri se u milisekundama na serveru radi rešavanja eventualnog izjednačenja.
               </p>
               <button
                 type="button"

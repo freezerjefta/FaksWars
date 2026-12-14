@@ -36,7 +36,7 @@ export function MojBrojGame({ battleContext, onComplete }: Props) {
       '/api/game/moj-broj/start',
       {
         method: 'POST',
-        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+        body: JSON.stringify(battleContext ?? {}),
       },
     )
       .then((data) => {

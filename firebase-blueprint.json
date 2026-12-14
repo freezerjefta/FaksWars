@@ -222,6 +222,18 @@
         "submitted": { "type": "boolean" }
       },
       "required": ["id", "uid", "seedKey", "sessionId", "startedAt", "expiresAt", "submitted"]
+    },
+    "GameContent": {
+      "title": "GameContent",
+      "description": "Server-only quiz sets (Spojnice, Asocijacije)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["spojnice", "asocijacije"] },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["type", "active"]
     }
   },
   "firestore": {
@@ -272,6 +284,10 @@
     "/game_seed_claims/{claimId}": {
       "schema": { "$ref": "#/entities/SeedClaim" },
       "description": "Server-only seedKey submission locks (client access denied)"
+    },
+    "/game_content/{setId}": {
+      "schema": { "$ref": "#/entities/GameContent" },
+      "description": "Server-only game content catalog (client access denied)"
     }
   }
 }

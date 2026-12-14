@@ -329,3 +329,16 @@ export const DEFAULT_CREST_CONFIG: CrestConfig = {
   finish: 'metallic',
   emblem: 'crown',
 };
+
+
+const belgradeDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Belgrade',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export function getBelgradeDateString(nowMs: number = Date.now()): string {
+  return belgradeDateFormatter.format(new Date(nowMs));
+}
+

@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import express from 'express';
-import { NOVI_SAD_DEPARTMENTS, NOVI_SAD_FACULTIES } from '../shared/noviSadData.ts';
-import type { BattleLineupSlot, MiniGameType } from '../shared/types.ts';
+import {
+  NOVI_SAD_DEPARTMENTS,
+  NOVI_SAD_FACULTIES,
+} from '../shared/noviSadData.ts';
+import type {
+  BattleLineupSlot,
+  CrestConfig,
+  MiniGameType,
+} from '../shared/types.ts';
 import {
   calculateAsocijacijePoints,
   calculateSkockoPoints,
@@ -10,7 +17,6 @@ import {
   createSkockoSecret,
   evaluateMojBrojExpression,
   generateAsocijacijeSeed,
-  generateBattleBoardsSeed,
   generateMojBrojSeed,
   generateOpaqueSessionId,
   generateSlagalicaSeed,
@@ -23,7 +29,13 @@ import {
   type SkockoSymbol,
   validateSlagalicaWord,
 } from './gameEngine.ts';
-import { buildClaimId, HttpError, type GameSessionDoc, type ServerStore } from './store.ts';
+import {
+  buildClaimId,
+  HttpError,
+  type AsocijacijeTarget,
+  type GameSessionDoc,
+  type ServerStore,
+} from './store.ts';
 
 export interface AuthVerifier {
   verifyIdToken(token: string): Promise<{ uid: string; email?: string; admin?: boolean }>;
@@ -44,6 +56,7 @@ export interface CreateApiAppOptions {
 }
 
 const ROUND_GRACE_MS = 5000;
+const ASOCIJACIJE_MAX_WRONG = 3;
 
 function createRateLimiter(opts: {
   windowMs: number;
@@ -158,6 +171,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
   ): Promise<{
     mode: 'practice' | 'battle';
     seedKey: string;
+    generatorSeed: string;
     battleId?: string;
     boardNumber?: number;
   }> {
@@ -180,26 +194,66 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         uid,
         nowMs,
       );
-      return { mode: 'battle', battleId, boardNumber, seedKey };
+      return { mode: 'battle', battleId, boardNumber, seedKey, generatorSeed: seedKey };
     }
 
+    const seedKey = `practice_${gameType}_${crypto.randomUUID()}`;
     return {
       mode: 'practice',
-      seedKey: `practice_${gameType}_${crypto.randomUUID()}`,
+      seedKey,
+      generatorSeed: seedKey,
     };
   }
 
   // -------------------------------------------------------------------------
-  // BATTLE & PLAYOFF ROUTES
+  // CLAN JOIN & ONBOARDING ATOMIC ROUTE
   // -------------------------------------------------------------------------
-  app.post('/api/battle/generate-boards', requireAuth, (req: AuthenticatedRequest, res) => {
-    const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
-    if (!battleId || battleId.length > 128) {
-      res.status(400).json({ error: 'Neispravan ID bitke.' });
+  app.post('/api/clan/join', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const customClanName =
+      typeof req.body?.customClanName === 'string' ? req.body.customClanName : undefined;
+    const customCrestConfig =
+      req.body?.customCrestConfig && typeof req.body.customCrestConfig === 'object'
+        ? (req.body.customCrestConfig as CrestConfig)
+        : undefined;
+    try {
+      const result = await options.store.joinClan(
+        {
+          callerUid: req.uid!,
+          customClanName,
+          customCrestConfig,
+        },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri učlanjenju u klan.');
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // BATTLE & PLAYOFF ROUTES (All battle creation, lineup & scoring server-side)
+  // -------------------------------------------------------------------------
+  app.post('/api/battle/create', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const defenderClanId =
+      typeof req.body?.defenderClanId === 'string' ? req.body.defenderClanId.trim() : '';
+    const challengerLineup = req.body?.challengerLineup as BattleLineupSlot[] | undefined;
+    if (!defenderClanId || !Array.isArray(challengerLineup) || challengerLineup.length !== 5) {
+      res.status(400).json({ error: 'Nedostaje protivnički klan ili neispravna postava od 5 tabli.' });
       return;
     }
-    const boards = generateBattleBoardsSeed(battleId);
-    res.json({ boards });
+    try {
+      const created = await options.store.createBattle(
+        {
+          callerUid: req.uid!,
+          defenderClanId,
+          challengerLineup,
+        },
+        now(),
+      );
+      res.json(created);
+    } catch (err) {
+      sendError(res, err, 'Greška pri kreiranju 5v5 bitke.');
+    }
   });
 
   app.post('/api/battle/simulate-rival-board', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -224,8 +278,8 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       return;
     }
     try {
-      await options.store.acceptBattle(battleId, req.uid!, defenderLineup, now());
-      res.json({ ok: true });
+      const battle = await options.store.acceptBattle(battleId, req.uid!, defenderLineup, now());
+      res.json({ ok: true, battle });
     } catch (err) {
       sendError(res, err, 'Greška pri prihvatanju izazova.');
     }
@@ -289,8 +343,11 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
   app.post('/api/game/slagalica/start', async (req: AuthenticatedRequest, res) => {
     try {
       const nowMs = now();
-      const ctx = await resolveStartContext(req.body ?? {}, 'slagalica', req.uid!, nowMs);
-      const seed = generateSlagalicaSeed(ctx.seedKey);
+      const [ctx, content] = await Promise.all([
+        resolveStartContext(req.body ?? {}, 'slagalica', req.uid!, nowMs),
+        options.store.getActiveContent(nowMs),
+      ]);
+      const seed = generateSlagalicaSeed(ctx.generatorSeed, content.extraWords);
       const durationMs = 60_000;
       const sessionId = generateOpaqueSessionId('slag');
       const sessionDoc: GameSessionDoc = {
@@ -343,6 +400,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession(
         sessionId,
         req.uid!,
@@ -357,8 +415,10 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             word,
             session.maxTileLength ?? 0,
             session.bestWord ?? '',
+            content.extraWords,
           );
           const timeMs = computeElapsedMs(session.startedAt, session.durationMs, nowMs);
+
           return {
             patch: {
               finished: true,
@@ -368,7 +428,11 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             },
             awardPoints: result.points,
             awardWon: result.valid && result.points > 0,
-            result: { ...result, timeMs, sessionId: session.sessionId },
+            result: {
+              ...result,
+              timeMs,
+              sessionId: session.sessionId,
+            },
           };
         },
       );
@@ -385,7 +449,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     try {
       const nowMs = now();
       const ctx = await resolveStartContext(req.body ?? {}, 'moj_broj', req.uid!, nowMs);
-      const seed = generateMojBrojSeed(ctx.seedKey);
+      const seed = generateMojBrojSeed(ctx.generatorSeed);
       const durationMs = 60_000;
       const sessionId = generateOpaqueSessionId('mb');
       const sessionDoc: GameSessionDoc = {
@@ -477,13 +541,16 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
   });
 
   // -------------------------------------------------------------------------
-  // 3. SPOJNICE API
+  // 3. SPOJNICE API (Sets loaded strictly from server content cache)
   // -------------------------------------------------------------------------
   app.post('/api/game/spojnice/start', async (req: AuthenticatedRequest, res) => {
     try {
       const nowMs = now();
-      const ctx = await resolveStartContext(req.body ?? {}, 'spojnice', req.uid!, nowMs);
-      const seed = generateSpojniceSeed(ctx.seedKey);
+      const [ctx, content] = await Promise.all([
+        resolveStartContext(req.body ?? {}, 'spojnice', req.uid!, nowMs),
+        options.store.getActiveContent(nowMs),
+      ]);
+      const seed = generateSpojniceSeed(ctx.generatorSeed, content.spojniceSets);
       const durationMs = 60_000;
       const sessionId = generateOpaqueSessionId('spoj');
       const sessionDoc: GameSessionDoc = {
@@ -544,6 +611,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession(
         sessionId,
         req.uid!,
@@ -562,7 +630,12 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             throw new HttpError(400, 'Ovaj desni pojam je već iskorišćen.');
           }
 
-          const stepCheck = checkSpojniceStep(session.setId, leftText, rightText);
+          const stepCheck = checkSpojniceStep(
+            session.setId,
+            leftText,
+            rightText,
+            content.spojniceSets,
+          );
           if (!stepCheck.validLeft || !stepCheck.validRight) {
             throw new HttpError(400, 'Pojam ne pripada ovoj rundi.');
           }
@@ -583,7 +656,6 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
               usedRight: nextUsedRight,
               correctCount: nextCorrectCount,
             },
-            // Never return expectedRight mid-game!
             result: { correct: stepCheck.correct },
           };
         },
@@ -602,6 +674,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession(
         sessionId,
         req.uid!,
@@ -611,9 +684,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
           if (session.gameType !== 'spojnice' || !session.setId) {
             throw new HttpError(400, 'Nevažeća sesija za Spojnice.');
           }
-          // Strictly grade server-recorded attempts only (ignore any client-sent attempts)
-          const graded = gradeSpojniceMatches(session.setId, session.attempts ?? []);
+          const graded = gradeSpojniceMatches(
+            session.setId,
+            session.attempts ?? [],
+            content.spojniceSets,
+          );
           const timeMs = computeElapsedMs(session.startedAt, session.durationMs, nowMs);
+
           return {
             patch: {
               finished: true,
@@ -624,7 +701,10 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             awardPoints: graded.points,
             awardWon: graded.points > 0,
             result: {
-              ...graded,
+              points: graded.points,
+              correctCount: graded.correctCount,
+              results: graded.results,
+              allPairs: graded.allPairs,
               timeMs,
               sessionId: session.sessionId,
             },
@@ -646,7 +726,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       const ctx = await resolveStartContext(req.body ?? {}, 'skocko', req.uid!, nowMs);
       const durationMs = 75_000;
       const sessionId = generateOpaqueSessionId('sk');
-      const secret = createSkockoSecret(ctx.seedKey);
+      const secret = createSkockoSecret(ctx.generatorSeed);
       const sessionDoc: GameSessionDoc = {
         sessionId,
         uid: req.uid!,
@@ -801,15 +881,25 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
   });
 
   // -------------------------------------------------------------------------
-  // 5. ASOCIJACIJE API (Session-tracked clues, guesses & finish)
+  // 5. ASOCIJACIJE API (Session-tracked clues, 3-miss limit, & finish)
   // -------------------------------------------------------------------------
   app.post('/api/game/asocijacije/start', async (req: AuthenticatedRequest, res) => {
     try {
       const nowMs = now();
-      const ctx = await resolveStartContext(req.body ?? {}, 'asocijacije', req.uid!, nowMs);
-      const seed = generateAsocijacijeSeed(ctx.seedKey);
+      const [ctx, content] = await Promise.all([
+        resolveStartContext(req.body ?? {}, 'asocijacije', req.uid!, nowMs),
+        options.store.getActiveContent(nowMs),
+      ]);
+      const seed = generateAsocijacijeSeed(ctx.generatorSeed, content.asocijacijeSets);
       const durationMs = 90_000;
       const sessionId = generateOpaqueSessionId('asoc');
+      const initialWrong: Record<AsocijacijeTarget, number> = {
+        A: 0,
+        B: 0,
+        V: 0,
+        G: 0,
+        FINAL: 0,
+      };
       const sessionDoc: GameSessionDoc = {
         sessionId,
         uid: req.uid!,
@@ -830,6 +920,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         title: seed.title,
         openedClues: { A: [], B: [], V: [], G: [] },
         solvedColumns: { A: false, B: false, V: false, G: false },
+        wrongGuesses: initialWrong,
         finalSolved: false,
       };
       const claim = {
@@ -846,6 +937,8 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         sessionId: active.sessionId,
         title: active.title,
         columnKeys: ['A', 'B', 'V', 'G'],
+        maxWrongAttempts: ASOCIJACIJE_MAX_WRONG,
+        wrongGuesses: active.wrongGuesses ?? initialWrong,
         durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 90),
       });
     } catch (err) {
@@ -871,6 +964,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     const typedCol = col as 'A' | 'B' | 'V' | 'G';
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession(
         sessionId,
         req.uid!,
@@ -887,7 +981,12 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             throw new HttpError(400, 'Ova kolona je već rešena.');
           }
 
-          const clue = getAsocijacijeClue(session.setId, typedCol, rowIdx);
+          const clue = getAsocijacijeClue(
+            session.setId,
+            typedCol,
+            rowIdx,
+            content.asocijacijeSets,
+          );
           const opened = session.openedClues ?? { A: [], B: [], V: [], G: [] };
           const colList = opened[typedCol] ?? [];
           const nextOpened = colList.includes(rowIdx)
@@ -918,12 +1017,16 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       res.status(400).json({ error: 'Neispravan pokušaj.' });
       return;
     }
-    const typedTarget = target as 'A' | 'B' | 'V' | 'G' | 'FINAL';
+    const typedTarget = target as AsocijacijeTarget;
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession<{
         correct: boolean;
         canonicalAnswer?: string;
+        remainingAttempts: number;
+        locked: boolean;
+        wrongGuesses: Record<AsocijacijeTarget, number>;
       }>(
         sessionId,
         req.uid!,
@@ -940,15 +1043,57 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             throw new HttpError(400, 'Ova kolona je već rešena.');
           }
 
-          const check = checkAsocijacijeGuess(session.setId, typedTarget, guess);
-          if (!check.correct) {
-            return { result: { correct: false } };
+          const currentWrongMap: Record<AsocijacijeTarget, number> = {
+            A: session.wrongGuesses?.A ?? 0,
+            B: session.wrongGuesses?.B ?? 0,
+            V: session.wrongGuesses?.V ?? 0,
+            G: session.wrongGuesses?.G ?? 0,
+            FINAL: session.wrongGuesses?.FINAL ?? 0,
+          };
+
+          if (currentWrongMap[typedTarget] >= ASOCIJACIJE_MAX_WRONG) {
+            throw new HttpError(
+              400,
+              `Dostignut je maksimum od ${ASOCIJACIJE_MAX_WRONG} pogrešna pokušaja za ovaj cilj.`,
+            );
           }
+
+          const check = checkAsocijacijeGuess(
+            session.setId,
+            typedTarget,
+            guess,
+            content.asocijacijeSets,
+          );
+          if (!check.correct) {
+            const nextWrongCount = currentWrongMap[typedTarget] + 1;
+            const nextWrongMap = { ...currentWrongMap, [typedTarget]: nextWrongCount };
+            const remainingAttempts = Math.max(0, ASOCIJACIJE_MAX_WRONG - nextWrongCount);
+            return {
+              patch: { wrongGuesses: nextWrongMap },
+              result: {
+                correct: false,
+                remainingAttempts,
+                locked: remainingAttempts === 0,
+                wrongGuesses: nextWrongMap,
+              },
+            };
+          }
+
+          const remainingAttempts = Math.max(
+            0,
+            ASOCIJACIJE_MAX_WRONG - currentWrongMap[typedTarget],
+          );
 
           if (typedTarget === 'FINAL') {
             return {
               patch: { finalSolved: true },
-              result: { correct: true, canonicalAnswer: check.canonicalAnswer },
+              result: {
+                correct: true,
+                canonicalAnswer: check.canonicalAnswer,
+                remainingAttempts,
+                locked: false,
+                wrongGuesses: currentWrongMap,
+              },
             };
           }
 
@@ -957,7 +1102,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             patch: {
               solvedColumns: { ...prevSolved, [typedTarget]: true },
             },
-            result: { correct: true, canonicalAnswer: check.canonicalAnswer },
+            result: {
+              correct: true,
+              canonicalAnswer: check.canonicalAnswer,
+              remainingAttempts,
+              locked: false,
+              wrongGuesses: currentWrongMap,
+            },
           };
         },
       );
@@ -975,6 +1126,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
     try {
       const nowMs = now();
+      const content = await options.store.getActiveContent(nowMs);
       const payload = await options.store.mutateSession(
         sessionId,
         req.uid!,
@@ -985,7 +1137,6 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
             throw new HttpError(400, 'Nevažeća sesija za Asocijacije.');
           }
 
-          // Compute points strictly from server-side session state (never trust client counts)
           const solvedColumns = session.solvedColumns ?? {
             A: false,
             B: false,
@@ -1002,7 +1153,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
           const finalSolved = Boolean(session.finalSolved);
           const points = calculateAsocijacijePoints(solvedColumns, openedCounts, finalSolved);
           const timeMs = computeElapsedMs(session.startedAt, session.durationMs, nowMs);
-          const fullSolution = getAsocijacijeRevealAll(session.setId);
+          const fullSolution = getAsocijacijeRevealAll(session.setId, content.asocijacijeSets);
 
           return {
             patch: {

@@ -30,7 +30,7 @@ export function SlagalicaGame({ battleContext, onComplete }: Props) {
       '/api/game/slagalica/start',
       {
         method: 'POST',
-        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+        body: JSON.stringify(battleContext ?? {}),
       },
     )
       .then((data) => {
@@ -92,7 +92,7 @@ export function SlagalicaGame({ battleContext, onComplete }: Props) {
         valid: boolean;
         points: number;
         reason?: string;
-        bestWord?: string;
+        bestWord: string;
         timeMs: number;
         sessionId: string;
       }>('/api/game/slagalica/submit', {
@@ -110,8 +110,8 @@ export function SlagalicaGame({ battleContext, onComplete }: Props) {
           points: res.points,
           timeMs: res.timeMs,
           summary: res.valid
-            ? `Reč "${assembledWord.toUpperCase()}" — ${res.points} poena (najduža: ${res.bestWord?.toUpperCase()})`
-            : `${res.reason || 'Bez validne reči'} (najduža: ${res.bestWord?.toUpperCase()})`,
+            ? `Reč "${assembledWord.toUpperCase()}" — ${res.points} poena (najduža: ${res.bestWord.toUpperCase()})`
+            : `${res.reason || 'Bez validne reči'} (najduža: ${res.bestWord.toUpperCase()})`,
         });
       }, 1800);
     } catch (err) {

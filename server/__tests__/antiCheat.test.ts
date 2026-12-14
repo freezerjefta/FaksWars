@@ -1,314 +1,22 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type {
   BattleBoardDoc,
+  BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
-  FacultyFirestoreState,
-  MiniGameType,
-  PlayoffTournamentDoc,
   UserProfilePublic,
 } from '../../shared/types.ts';
-import { DEFAULT_AVATAR_CONFIG, DEFAULT_CREST_CONFIG, DEFAULT_GAME_STATS } from '../../shared/noviSadData.ts';
-import { createApiApp, type AuthVerifier } from '../app.ts';
-import { computeDeterministicRivalScore } from '../gameEngine.ts';
-import { ASOCIJACIJE_SETS, SPOJNICE_SETS } from '../serbianData.ts';
 import {
-  HttpError,
-  type GameSessionDoc,
-  type SeedClaimDoc,
-  type ServerStore,
-} from '../store.ts';
-
-class InMemoryServerStore implements ServerStore {
-  sessions = new Map<string, GameSessionDoc>();
-  claims = new Map<string, SeedClaimDoc>();
-  users = new Map<string, UserProfilePublic>();
-  clans = new Map<string, ClanDoc>();
-  faculties = new Map<string, FacultyFirestoreState>();
-  battles = new Map<string, ClanBattleDoc>();
-  boards = new Map<string, Map<number, BattleBoardDoc>>();
-  playoff: PlayoffTournamentDoc | null = null;
-
-  async getBattleStartEligibility(
-    battleId: string,
-    boardNumber: number,
-    gameType: MiniGameType,
-    uid: string,
-    nowMs: number,
-  ) {
-    const battle = this.battles.get(battleId);
-    if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
-    const board = this.boards.get(battleId)?.get(boardNumber);
-    if (!board) throw new HttpError(404, 'Tabla bitke nije pronađena.');
-    const user = this.users.get(uid);
-    if (!user) throw new HttpError(403, 'Profil studenta nije pronađen.');
-    if (battle.status !== 'active') throw new HttpError(400, 'Bitka trenutno nije aktivna.');
-    if (new Date(battle.expiresAt).getTime() <= nowMs) {
-      throw new HttpError(400, 'Vreme za ovu bitku je isteklo.');
-    }
-    if (board.gameType !== gameType) {
-      throw new HttpError(400, 'Tip mini-igre ne odgovara izabranoj tabli.');
-    }
-
-    const isChallenger =
-      board.challengerUserId === uid &&
-      user.clanId === battle.challengerClanId &&
-      (board.status === 'pending' || board.status === 'defender_done');
-    const isDefender =
-      board.defenderUserId === uid &&
-      user.clanId === battle.defenderClanId &&
-      (board.status === 'pending' || board.status === 'challenger_done');
-
-    if (!isChallenger && !isDefender) {
-      throw new HttpError(403, 'Nisi dodeljen ovoj tabli ili je tvoja strana već odigrala.');
-    }
-    return { seedKey: `${battleId}_b${boardNumber}` };
-  }
-
-  async startSession(session: GameSessionDoc, claim: SeedClaimDoc | null, nowMs: number) {
-    if (!claim) {
-      this.sessions.set(session.sessionId, structuredClone(session));
-      return session;
-    }
-    const existingClaim = this.claims.get(claim.id);
-    if (existingClaim) {
-      const existingSession = this.sessions.get(existingClaim.sessionId);
-      if (existingClaim.submitted || existingSession?.finished || nowMs > existingClaim.expiresAt) {
-        throw new HttpError(409, 'Ova runda je već odigrana ili je isteklo vreme.');
-      }
-      if (existingSession) {
-        return structuredClone(existingSession);
-      }
-    }
-    this.claims.set(claim.id, structuredClone(claim));
-    this.sessions.set(session.sessionId, structuredClone(session));
-    return session;
-  }
-
-  async mutateSession<T>(
-    sessionId: string,
-    uid: string,
-    opts: {
-      requireOpen: boolean;
-      checkExpiry: boolean;
-      markClaimSubmitted?: boolean;
-      settlePractice?: boolean;
-    },
-    nowMs: number,
-    mutator: (session: GameSessionDoc) => {
-      patch?: Partial<GameSessionDoc>;
-      result: T;
-      awardPoints?: number;
-      awardWon?: boolean;
-    },
-  ): Promise<T> {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new HttpError(404, 'Sesija igre nije pronađena.');
-    if (session.uid !== uid) throw new HttpError(403, 'Nemaš pristup ovoj sesiji igre.');
-    if (opts.requireOpen && session.finished) {
-      throw new HttpError(409, 'Ova partija je već završena.');
-    }
-    if (opts.checkExpiry && nowMs > session.expiresAt) {
-      throw new HttpError(400, 'Vreme za ovu rundu je isteklo.');
-    }
-
-    const claimKey = `${uid}__${session.seedKey}`;
-    const claim = opts.markClaimSubmitted ? this.claims.get(claimKey) : undefined;
-    if (claim?.submitted) {
-      throw new HttpError(409, 'Rezultat za ovu rundu je već predat.');
-    }
-
-    const out = mutator(structuredClone(session));
-    const isFinishing = out.patch?.finished === true;
-    Object.assign(session, out.patch ?? {});
-
-    if (
-      isFinishing &&
-      opts.settlePractice &&
-      session.mode === 'practice' &&
-      !session.practiceSettled &&
-      typeof out.awardPoints === 'number'
-    ) {
-      session.practiceSettled = true;
-      const user = this.users.get(uid);
-      if (user) {
-        user.xp += 15 + out.awardPoints;
-        user.level = Math.max(1, Math.floor(user.xp / 150) + 1);
-        const st = user.gameStats[session.gameType];
-        st.played += 1;
-        if (out.awardWon ?? out.awardPoints > 0) st.wins += 1;
-        else st.losses += 1;
-        st.bestScore = Math.max(st.bestScore, out.awardPoints);
-      }
-    }
-
-    if (isFinishing && claim) {
-      claim.submitted = true;
-    }
-
-    return out.result;
-  }
-
-  async simulateRivalBoards(battleId: string, callerUid: string) {
-    const battle = this.battles.get(battleId);
-    if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
-    if (!battle.isRivalSimulation) throw new HttpError(400, 'Ova bitka nije simulacija rivala.');
-    if (!battle.participantUids.includes(callerUid)) {
-      throw new HttpError(403, 'Nemaš dozvolu.');
-    }
-    const defClan = this.clans.get(battle.defenderClanId);
-    if (!defClan || !defClan.isStarterRival) {
-      throw new HttpError(400, 'Samo starter rivali mogu biti simulirani.');
-    }
-    const battleBoards = this.boards.get(battleId)!;
-    const updatedBoards: number[] = [];
-    for (const [n, b] of battleBoards) {
-      if (b.status !== 'pending') continue;
-      const sim = computeDeterministicRivalScore(battleId, n, b.gameType, defClan.studyYear);
-      b.defenderPoints = sim.points;
-      b.defenderTimeMs = sim.timeMs;
-      b.status = 'defender_done';
-      updatedBoards.push(n);
-    }
-    return { updatedBoards };
-  }
-
-  async acceptBattle(battleId: string, callerUid: string, defenderLineup: ClanBattleDoc['defenderLineup']) {
-    const battle = this.battles.get(battleId);
-    const caller = this.users.get(callerUid);
-    if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
-    if (!caller || caller.clanId !== battle.defenderClanId) {
-      throw new HttpError(403, 'Samo član branilačkog klana može prihvatiti izazov.');
-    }
-    if (battle.status !== 'pending_accept') {
-      throw new HttpError(400, 'Izazov je već prihvaćen ili završen.');
-    }
-    battle.defenderLineup = defenderLineup;
-    battle.status = 'active';
-    const battleBoards = this.boards.get(battleId)!;
-    for (let i = 0; i < 5; i++) {
-      const b = battleBoards.get(i + 1)!;
-      b.defenderUserId = defenderLineup[i].uid;
-      b.defenderUsername = defenderLineup[i].username;
-    }
-  }
-
-  async settleBattleBoard(battleId: string, boardNumber: number, sessionId: string, callerUid: string, nowMs: number) {
-    const session = this.sessions.get(sessionId);
-    const battle = this.battles.get(battleId);
-    const board = this.boards.get(battleId)?.get(boardNumber);
-    const user = this.users.get(callerUid);
-
-    if (!session) throw new HttpError(404, 'Sesija igre nije pronađena.');
-    if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
-    if (!board) throw new HttpError(404, 'Tabla bitke nije pronađena.');
-    if (!user) throw new HttpError(403, 'Profil nije pronađen.');
-    if (session.uid !== callerUid) throw new HttpError(403, 'Sesija ne pripada igraču.');
-    if (!session.finished) throw new HttpError(400, 'Igra nije završena.');
-    if (session.battleSettled) throw new HttpError(409, 'Već upisano na tablu.');
-    if (session.mode !== 'battle' || session.battleId !== battleId || session.boardNumber !== boardNumber) {
-      throw new HttpError(400, 'Sesija ne pripada ovoj tabli.');
-    }
-    if (battle.status !== 'active') throw new HttpError(400, 'Bitka nije aktivna.');
-    if (new Date(battle.expiresAt).getTime() <= nowMs) throw new HttpError(400, 'Rok bitke je istekao.');
-    if (board.status === 'resolved') throw new HttpError(409, 'Ova tabla je već rešena.');
-
-    const side =
-      board.challengerUserId === callerUid && user.clanId === battle.challengerClanId
-        ? 'challenger'
-        : board.defenderUserId === callerUid && user.clanId === battle.defenderClanId
-          ? 'defender'
-          : null;
-    if (!side) throw new HttpError(403, 'Nisi učesnik ove table.');
-    if (
-      (side === 'challenger' && board.status === 'challenger_done') ||
-      (side === 'defender' && board.status === 'defender_done')
-    ) {
-      throw new HttpError(409, 'Strana je već odigrala.');
-    }
-
-    if (side === 'challenger') {
-      board.challengerPoints = session.finalPoints;
-      board.challengerTimeMs = session.finalTimeMs;
-    } else {
-      board.defenderPoints = session.finalPoints;
-      board.defenderTimeMs = session.finalTimeMs;
-    }
-
-    const bothDone =
-      (side === 'challenger' && (board.status === 'defender_done' || battle.isRivalSimulation)) ||
-      (side === 'defender' && board.status === 'challenger_done');
-    board.status = bothDone ? 'resolved' : side === 'challenger' ? 'challenger_done' : 'defender_done';
-
-    if (bothDone) {
-      if (board.challengerPoints > board.defenderPoints) board.winnerSide = 'challenger';
-      else if (board.defenderPoints > board.challengerPoints) board.winnerSide = 'defender';
-      else board.winnerSide = board.challengerTimeMs <= board.defenderTimeMs ? 'challenger' : 'defender';
-    }
-
-    let cScore = 0;
-    let dScore = 0;
-    for (const b of this.boards.get(battleId)!.values()) {
-      if (b.winnerSide === 'challenger') cScore++;
-      if (b.winnerSide === 'defender') dScore++;
-    }
-    battle.challengerScore = cScore;
-    battle.defenderScore = dScore;
-    if (cScore >= 3 || dScore >= 3) {
-      battle.status = 'completed';
-      const cWon = cScore >= 3;
-      battle.winnerClanId = cWon ? battle.challengerClanId : battle.defenderClanId;
-      battle.pointsAwarded = 30;
-      const winClan = this.clans.get(battle.winnerClanId);
-      const loseClan = this.clans.get(cWon ? battle.defenderClanId : battle.challengerClanId);
-      if (winClan) {
-        winClan.points += 30;
-        winClan.wins += 1;
-      }
-      if (loseClan) {
-        loseClan.points = Math.max(0, loseClan.points - 15);
-        loseClan.losses += 1;
-      }
-      const fac = this.faculties.get(battle.facultyId);
-      if (fac) {
-        fac.totalPoints += 30;
-      }
-    }
-
-    session.battleSettled = true;
-    user.xp += 25 + session.finalPoints;
-
-    return {
-      battle: structuredClone(battle),
-      board: structuredClone(board),
-      wonBoard: bothDone ? board.winnerSide === side : undefined,
-      points: session.finalPoints,
-      timeMs: session.finalTimeMs,
-    };
-  }
-
-  async ensurePlayoffTournament(): Promise<PlayoffTournamentDoc> {
-    if (!this.playoff) {
-      this.playoff = {
-        id: 'faks_rat_current',
-        weekLabel: 'Subotnji Faks Rat',
-        status: 'quarterfinals',
-        championClanId: '',
-        championClanName: '',
-        championFacultyId: '',
-        matches: [],
-      };
-    }
-    return this.playoff;
-  }
-
-  async advancePlayoff(): Promise<PlayoffTournamentDoc> {
-    const t = await this.ensurePlayoffTournament();
-    t.status = 'semifinals';
-    return t;
-  }
-}
+  DEFAULT_AVATAR_CONFIG,
+  DEFAULT_CREST_CONFIG,
+  DEFAULT_GAME_STATS,
+} from '../../shared/noviSadData.ts';
+import { createApiApp, type AuthVerifier } from '../app.ts';
+import { ASOCIJACIJE_SETS, SPOJNICE_SETS } from '../serbianData.ts';
+import { InMemoryServerStore } from './inMemoryStore.ts';
 
 describe('Anti-cheat HTTP API enforcement', () => {
   let store: InMemoryServerStore;
@@ -379,13 +87,7 @@ describe('Anti-cheat HTTP API enforcement', () => {
 
   beforeEach(() => {
     fakeNow += 120_000; // reset sliding rate-limit window cleanly per test
-    store.sessions.clear();
-    store.claims.clear();
-    store.users.clear();
-    store.clans.clear();
-    store.faculties.clear();
-    store.battles.clear();
-    store.boards.clear();
+    store.resetAll();
 
     store.users.set('player1', makeUser('player1', 'ftn_siit_y2'));
     store.users.set('player2', makeUser('player2', 'ftn_ra_y2'));
@@ -404,6 +106,10 @@ describe('Anti-cheat HTTP API enforcement', () => {
       captainId: 'player1',
       isStarterRival: false,
     });
+    store.clanMembers.set(
+      'ftn_siit_y2',
+      new Map([['player1', { uid: 'player1', username: 'player1', role: 'captain' }]]),
+    );
     store.clans.set('ftn_ra_y2', {
       id: 'ftn_ra_y2',
       facultyId: 'ftn',
@@ -419,6 +125,10 @@ describe('Anti-cheat HTTP API enforcement', () => {
       captainId: 'player2',
       isStarterRival: false,
     });
+    store.clanMembers.set(
+      'ftn_ra_y2',
+      new Map([['player2', { uid: 'player2', username: 'player2', role: 'captain' }]]),
+    );
     store.faculties.set('ftn', {
       id: 'ftn',
       name: 'FTN',
@@ -482,9 +192,10 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(seventh.status).toBe(409);
   });
 
-  it('Asocijacije: /finish ignores spoofed client payload and grades strictly from server session', async () => {
+  it('Asocijacije: /finish ignores spoofed client payload and enforces max 3 wrong guesses per target', async () => {
     const start = await api('/api/game/asocijacije/start', { token: 'token_p1' });
     expect(start.status).toBe(200);
+    expect(start.data.maxWrongAttempts).toBe(3);
     const sessionId = String(start.data.sessionId);
     expect(start.data.fullSolution).toBeUndefined();
 
@@ -501,12 +212,48 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(spoofedFinish.status).toBe(200);
     expect(spoofedFinish.data.points).toBe(0);
 
-    // Legitimate play: open 1 clue and guess column A
+    // Legitimate play + 3-wrong-guess limit per column and FINAL
     const start2 = await api('/api/game/asocijacije/start', { token: 'token_p1' });
     const s2 = String(start2.data.sessionId);
     const setId = store.sessions.get(s2)!.setId!;
     const set = ASOCIJACIJE_SETS.find((s) => s.id === setId)!;
 
+    // Miss column B 3 times -> locks only column B
+    for (let i = 1; i <= 3; i++) {
+      const badB = await api('/api/game/asocijacije/guess', {
+        token: 'token_p1',
+        body: { sessionId: s2, target: 'B', guess: `potpuno_pogresno_${i}` },
+      });
+      expect(badB.status).toBe(200);
+      expect(badB.data.correct).toBe(false);
+      expect(badB.data.remainingAttempts).toBe(3 - i);
+      expect(badB.data.locked).toBe(i === 3);
+    }
+
+    // 4th attempt on locked column B is rejected even with the real answer!
+    const fourthB = await api('/api/game/asocijacije/guess', {
+      token: 'token_p1',
+      body: { sessionId: s2, target: 'B', guess: set.columns.B.answers[0] },
+    });
+    expect(fourthB.status).toBe(400);
+
+    // Miss FINAL 3 times -> locks FINAL
+    for (let i = 1; i <= 3; i++) {
+      const badFinal = await api('/api/game/asocijacije/guess', {
+        token: 'token_p1',
+        body: { sessionId: s2, target: 'FINAL', guess: `pogresno_final_${i}` },
+      });
+      expect(badFinal.status).toBe(200);
+      expect(badFinal.data.remainingAttempts).toBe(3 - i);
+      expect(badFinal.data.locked).toBe(i === 3);
+    }
+    const fourthFinal = await api('/api/game/asocijacije/guess', {
+      token: 'token_p1',
+      body: { sessionId: s2, target: 'FINAL', guess: set.finalAnswers[0] },
+    });
+    expect(fourthFinal.status).toBe(400);
+
+    // Column A is still open and solvable
     const clueRes = await api('/api/game/asocijacije/clue', {
       token: 'token_p1',
       body: { sessionId: s2, col: 'A', rowIdx: 0 },
@@ -520,6 +267,7 @@ describe('Anti-cheat HTTP API enforcement', () => {
     });
     expect(guessRes.status).toBe(200);
     expect(guessRes.data.correct).toBe(true);
+    expect(guessRes.data.remainingAttempts).toBe(3);
 
     const realFinish = await api('/api/game/asocijacije/finish', {
       token: 'token_p1',
@@ -588,6 +336,143 @@ describe('Anti-cheat HTTP API enforcement', () => {
       body: { sessionId: lateId, word: 'student' },
     });
     expect(lateSubmit.status).toBe(400);
+  });
+
+  it('server /api/clan/join creates clan & increments memberCount server-side only', async () => {
+    store.clans.delete('ftn_siit_y2');
+    store.clanMembers.delete('ftn_siit_y2');
+
+    const firstJoin = await api('/api/clan/join', {
+      token: 'token_p1',
+      body: { customClanName: 'SIIT Gardisti' },
+    });
+    expect(firstJoin.status).toBe(200);
+    expect((firstJoin.data.clan as ClanDoc).memberCount).toBe(1);
+    expect(firstJoin.data.role).toBe('captain');
+
+    // Second student in same department & study year joins -> memberCount becomes 2
+    store.users.set('player2', makeUser('player2', 'ftn_siit_y2'));
+    store.users.get('player2')!.departmentId = 'ftn_siit';
+
+    const secondJoin = await api('/api/clan/join', { token: 'token_p2' });
+    expect(secondJoin.status).toBe(200);
+    expect((secondJoin.data.clan as ClanDoc).memberCount).toBe(2);
+    expect(secondJoin.data.role).toBe('member');
+
+    // Duplicate join is idempotent
+    const dupJoin = await api('/api/clan/join', { token: 'token_p2' });
+    expect(dupJoin.status).toBe(200);
+    expect((dupJoin.data.clan as ClanDoc).memberCount).toBe(2);
+  });
+
+  it('server /api/battle/create enforces faculty match, 48h cooldown between same clans, and 3/day rival limit', async () => {
+    const lineupP1: BattleLineupSlot[] = [1, 2, 3, 4, 5].map((n) => ({
+      boardNumber: n,
+      uid: 'player1',
+      username: 'player1',
+    }));
+
+    // Cross-faculty clan must be rejected
+    store.clans.set('pmf_info_y2', {
+      id: 'pmf_info_y2',
+      facultyId: 'pmf',
+      departmentId: 'pmf_info',
+      departmentName: 'Informatika',
+      studyYear: 2,
+      name: 'PMF Kodovi',
+      crestConfig: DEFAULT_CREST_CONFIG,
+      points: 100,
+      wins: 0,
+      losses: 0,
+      memberCount: 5,
+      captainId: 'bot_pmf',
+      isStarterRival: true,
+    });
+    const crossFaculty = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'pmf_info_y2', challengerLineup: lineupP1 },
+    });
+    expect(crossFaculty.status).toBe(400);
+
+    // Real PvP challenge creates UUID battle & 5 unique game boards
+    const createdPvp = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+    });
+    expect(createdPvp.status).toBe(200);
+    const pvpBattle = createdPvp.data.battle as ClanBattleDoc;
+    const pvpBoards = createdPvp.data.boards as BattleBoardDoc[];
+    expect(pvpBattle.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(pvpBoards).toHaveLength(5);
+    expect(new Set(pvpBoards.map((b) => b.gameType)).size).toBe(5);
+
+    // Same clan pair within 48h -> 429 cooldown
+    fakeNow += 24 * 3600 * 1000;
+    const withinCooldown = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+    });
+    expect(withinCooldown.status).toBe(429);
+
+    // Even reverse direction (defender challenging challenger) within 48h -> 429
+    const lineupP2: BattleLineupSlot[] = [1, 2, 3, 4, 5].map((n) => ({
+      boardNumber: n,
+      uid: 'player2',
+      username: 'player2',
+    }));
+    const reverseWithinCooldown = await api('/api/battle/create', {
+      token: 'token_p2',
+      body: { defenderClanId: 'ftn_siit_y2', challengerLineup: lineupP2 },
+    });
+    expect(reverseWithinCooldown.status).toBe(429);
+
+    // After 48h passes -> new battle succeeds
+    fakeNow += 25 * 3600 * 1000;
+    const afterCooldown = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+    });
+    expect(afterCooldown.status).toBe(200);
+
+    // Starter rival daily limit: max 3 per Belgrade day
+    store.clans.set('ftn_rival_bot', {
+      id: 'ftn_rival_bot',
+      facultyId: 'ftn',
+      departmentId: 'ftn_e2',
+      departmentName: 'E2',
+      studyYear: 1,
+      name: 'FTN Asistenti Bot',
+      crestConfig: DEFAULT_CREST_CONFIG,
+      points: 200,
+      wins: 0,
+      losses: 0,
+      memberCount: 5,
+      captainId: 'bot_ftn',
+      isStarterRival: true,
+    });
+
+    for (let i = 1; i <= 3; i++) {
+      const r = await api('/api/battle/create', {
+        token: 'token_p1',
+        body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+      });
+      expect(r.status).toBe(200);
+      expect((r.data.boards as BattleBoardDoc[]).every((b) => b.status === 'defender_done')).toBe(true);
+    }
+
+    const fourthRivalSameDay = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+    });
+    expect(fourthRivalSameDay.status).toBe(429);
+
+    // Next Belgrade calendar day allows rival battles again
+    fakeNow += 24 * 3600 * 1000;
+    const nextDayRival = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+    });
+    expect(nextDayRival.status).toBe(200);
   });
 
   it('derives battle seedKey server-side, blocks unauthorized players, and settles battle atomically', async () => {
@@ -735,5 +620,30 @@ describe('Anti-cheat HTTP API enforcement', () => {
     // player1 has independent bucket
     const p1Ok = await api('/api/game/moj-broj/start', { token: 'token_p1' });
     expect(p1Ok.status).toBe(200);
+  });
+
+  it('enforces hardened firestore.rules constraints for Phase 1 security posture', () => {
+    const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+    // game_content completely blocked to clients
+    expect(rules).toMatch(/match \/game_content\/\{setId\}\s*\{\s*allow read, write: if false;\s*\}/);
+
+    // battles & boards cannot be created/updated/deleted by clients
+    expect(rules).toMatch(/match \/clan_battles\/\{battleId\}[\s\S]*allow create, update, delete: if false;/);
+    expect(rules).toMatch(/match \/clan_battles\/\{battleId\}\/boards\/\{boardNumber\}[\s\S]*allow create, update, delete: if false;/);
+
+    // clans create blocked & no memberCount in client update affectedKeys
+    expect(rules).toMatch(/match \/clans\/\{clanId\}[\s\S]*allow create: if false;/);
+    expect(rules).toContain("affectedKeys().hasOnly(['name', 'crestConfig', 'updatedAt'])");
+    expect(rules).not.toContain('memberCount == existing().memberCount + 1');
+
+    // faculties create restricted to isAdmin()
+    expect(rules).toMatch(/match \/faculties\/\{facultyId\}[\s\S]*allow create: if isAdmin\(\)/);
+
+    // users_public create rejects initial XP/level/achievements/fake gameStats
+    expect(rules).toContain('incoming().level == 1');
+    expect(rules).toContain('incoming().xp == 0');
+    expect(rules).toContain('incoming().achievements.size() == 0');
+    expect(rules).toContain('isInitialGameStats(incoming().gameStats)');
   });
 });

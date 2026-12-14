@@ -37,7 +37,7 @@ export function SpojniceGame({ battleContext, onComplete }: Props) {
       durationSec: number;
     }>('/api/game/spojnice/start', {
       method: 'POST',
-      body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+      body: JSON.stringify(battleContext ?? {}),
     })
       .then((data) => {
         if (!active) return;

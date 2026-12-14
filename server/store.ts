@@ -1,7 +1,12 @@
+import crypto from 'node:crypto';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import {
   calculateBattlePoints,
+  DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
+  formatClanSubtitle,
+  getBelgradeDateString,
+  NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
 } from '../shared/noviSadData.ts';
 import type {
@@ -9,6 +14,7 @@ import type {
   BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
+  CrestConfig,
   FacultyFirestoreState,
   MiniGameType,
   PlayoffMatchEntry,
@@ -16,7 +22,12 @@ import type {
   UserProfilePublic,
 } from '../shared/types.ts';
 import {
+  createFirestoreContentProvider,
+  type ActiveGameContent,
+} from './contentCache.ts';
+import {
   computeDeterministicRivalScore,
+  generateBattleBoardsSeed,
   type SkockoSymbol,
 } from './gameEngine.ts';
 
@@ -27,6 +38,8 @@ export class HttpError extends Error {
     this.status = status;
   }
 }
+
+export type AsocijacijeTarget = 'A' | 'B' | 'V' | 'G' | 'FINAL';
 
 export interface GameSessionDoc {
   sessionId: string;
@@ -68,6 +81,7 @@ export interface GameSessionDoc {
   // Asocijacije
   openedClues?: Record<'A' | 'B' | 'V' | 'G', number[]>;
   solvedColumns?: Record<'A' | 'B' | 'V' | 'G', boolean>;
+  wrongGuesses?: Record<AsocijacijeTarget, number>;
   finalSolved?: boolean;
 }
 
@@ -88,6 +102,19 @@ export function buildClaimId(uid: string, seedKey: string): string {
   return `${safeUid}__${safeSeed}`.slice(0, 128);
 }
 
+function readTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    'toMillis' in raw &&
+    typeof (raw as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    return (raw as { toMillis: () => number }).toMillis();
+  }
+  return 0;
+}
+
 function computeNextUserProgress(
   profile: UserProfilePublic,
   patch: {
@@ -98,15 +125,9 @@ function computeNextUserProgress(
   },
   nowMs: number,
 ) {
-  const today = new Date(nowMs).toISOString().slice(0, 10);
+  const today = getBelgradeDateString(nowMs);
   const newXp = Math.max(0, (profile.xp ?? 0) + patch.addXp);
   const newLevel = Math.max(1, Math.floor(newXp / 150) + 1);
-
-  let streakDays = profile.streakDays ?? 1;
-  if (profile.lastActiveDate !== today) {
-    const yesterday = new Date(nowMs - 86400000).toISOString().slice(0, 10);
-    streakDays = profile.lastActiveDate === yesterday ? streakDays + 1 : 1;
-  }
 
   const nextStats = { ...(profile.gameStats ?? DEFAULT_GAME_STATS) };
   const prev = nextStats[patch.gameType] ?? { wins: 0, losses: 0, bestScore: 0, played: 0 };
@@ -129,7 +150,6 @@ function computeNextUserProgress(
   return {
     level: newLevel,
     xp: newXp,
-    streakDays,
     lastActiveDate: today,
     gameStats: nextStats,
     achievements: nextAchievements,
@@ -137,6 +157,27 @@ function computeNextUserProgress(
 }
 
 export interface ServerStore {
+  getActiveContent(nowMs: number): Promise<ActiveGameContent>;
+  invalidateContentCache(): void;
+
+  joinClan(
+    params: {
+      callerUid: string;
+      customClanName?: string;
+      customCrestConfig?: CrestConfig;
+    },
+    nowMs: number,
+  ): Promise<{ clan: ClanDoc; role: 'captain' | 'member' }>;
+
+  createBattle(
+    params: {
+      callerUid: string;
+      defenderClanId: string;
+      challengerLineup: BattleLineupSlot[];
+    },
+    nowMs: number,
+  ): Promise<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }>;
+
   getBattleStartEligibility(
     battleId: string,
     boardNumber: number,
@@ -180,7 +221,7 @@ export interface ServerStore {
     callerUid: string,
     defenderLineup: BattleLineupSlot[],
     nowMs: number,
-  ): Promise<void>;
+  ): Promise<ClanBattleDoc>;
 
   settleBattleBoard(
     battleId: string,
@@ -204,7 +245,363 @@ export interface ServerStore {
 // Production Firestore Store (Firebase Admin SDK)
 // ---------------------------------------------------------------------------
 export function createFirestoreStore(db: Firestore): ServerStore {
+  const contentProvider = createFirestoreContentProvider(db);
+
   return {
+    async getActiveContent(nowMs) {
+      return contentProvider.getActiveContent(nowMs);
+    },
+
+    invalidateContentCache() {
+      contentProvider.invalidate();
+    },
+
+    async joinClan({ callerUid, customClanName, customCrestConfig }) {
+      const userRef = db.collection('users_public').doc(callerUid);
+
+      return db.runTransaction(async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists) {
+          throw new HttpError(404, 'Profil studenta nije pronađen.');
+        }
+        const user = userSnap.data() as UserProfilePublic;
+        const dept = NOVI_SAD_DEPARTMENTS.find(
+          (d) => d.id === user.departmentId && d.facultyId === user.facultyId,
+        );
+        if (!dept) {
+          throw new HttpError(400, 'Neispravan smer ili fakultet u profilu.');
+        }
+
+        const expectedClanId = `${dept.id}_y${user.studyYear}`;
+        if (user.clanId !== expectedClanId) {
+          throw new HttpError(400, 'ID klana u profilu ne odgovara smeru i godini.');
+        }
+
+        const clanRef = db.collection('clans').doc(expectedClanId);
+        const memberRef = clanRef.collection('members').doc(callerUid);
+        const facRef = db.collection('faculties').doc(user.facultyId);
+
+        const [clanSnap, memberSnap, facSnap] = await Promise.all([
+          tx.get(clanRef),
+          tx.get(memberRef),
+          tx.get(facRef),
+        ]);
+
+        if (!facSnap.exists) {
+          const facMeta = NOVI_SAD_FACULTIES.find((f) => f.id === user.facultyId);
+          if (facMeta) {
+            const facDoc: FacultyFirestoreState = {
+              id: facMeta.id,
+              name: facMeta.name,
+              shortName: facMeta.shortName,
+              latitude: facMeta.latitude,
+              longitude: facMeta.longitude,
+              address: facMeta.address,
+              topClanId: '',
+              topClanName: '',
+              currentCrownUntil: '',
+              totalPoints: 0,
+            };
+            tx.set(facRef, facDoc);
+          }
+        }
+
+        if (clanSnap.exists && memberSnap.exists) {
+          const existingClan = clanSnap.data() as ClanDoc;
+          const memberData = memberSnap.data() as { role: 'captain' | 'member' };
+          return { clan: existingClan, role: memberData.role };
+        }
+
+        if (!clanSnap.exists) {
+          const cleanName =
+            typeof customClanName === 'string' && customClanName.trim().length >= 3
+              ? customClanName.trim().slice(0, 48)
+              : `${dept.shortCode} Legija`;
+
+          const newClan: ClanDoc = {
+            id: expectedClanId,
+            facultyId: user.facultyId,
+            departmentId: dept.id,
+            departmentName: dept.name,
+            studyYear: user.studyYear,
+            name: cleanName,
+            crestConfig: customCrestConfig ?? DEFAULT_CREST_CONFIG,
+            points: 0,
+            wins: 0,
+            losses: 0,
+            memberCount: 1,
+            captainId: callerUid,
+            isStarterRival: false,
+          };
+
+          tx.set(clanRef, {
+            ...newClan,
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          tx.set(memberRef, {
+            uid: callerUid,
+            username: user.username,
+            role: 'captain',
+            level: user.level ?? 1,
+            avatarConfig: user.avatarConfig,
+            joinedAt: FieldValue.serverTimestamp(),
+          });
+          return { clan: newClan, role: 'captain' };
+        }
+
+        const existingClan = clanSnap.data() as ClanDoc;
+        const role: 'captain' | 'member' =
+          existingClan.captainId === callerUid ? 'captain' : 'member';
+        const nextCount = (existingClan.memberCount ?? 0) + 1;
+
+        tx.update(clanRef, {
+          memberCount: nextCount,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(memberRef, {
+          uid: callerUid,
+          username: user.username,
+          role,
+          level: user.level ?? 1,
+          avatarConfig: user.avatarConfig,
+          joinedAt: FieldValue.serverTimestamp(),
+        });
+
+        return {
+          clan: { ...existingClan, memberCount: nextCount },
+          role,
+        };
+      });
+    },
+
+    async createBattle({ callerUid, defenderClanId, challengerLineup }, nowMs) {
+      if (!Array.isArray(challengerLineup) || challengerLineup.length !== 5) {
+        throw new HttpError(400, 'Postava izazivača mora imati tačno 5 tabli.');
+      }
+
+      const callerRef = db.collection('users_public').doc(callerUid);
+
+      return db.runTransaction(async (tx) => {
+        const callerSnap = await tx.get(callerRef);
+        if (!callerSnap.exists) {
+          throw new HttpError(403, 'Profil studenta nije pronađen.');
+        }
+        const caller = callerSnap.data() as UserProfilePublic;
+
+        if (!caller.clanId) {
+          throw new HttpError(403, 'Moraš pripadati klanu da bi pokrenuo bitku.');
+        }
+        if (caller.clanId === defenderClanId) {
+          throw new HttpError(400, 'Ne možeš izazvati sopstveni klan.');
+        }
+
+        const challengerClanRef = db.collection('clans').doc(caller.clanId);
+        const defenderClanRef = db.collection('clans').doc(defenderClanId);
+        const callerMemberRef = challengerClanRef.collection('members').doc(callerUid);
+
+        const uniqueLineupUids = Array.from(new Set(challengerLineup.map((s) => s.uid)));
+        const lineupMemberRefs = uniqueLineupUids.map((uid) =>
+          challengerClanRef.collection('members').doc(uid),
+        );
+
+        const facultyBattlesQuery = db
+          .collection('clan_battles')
+          .where('facultyId', '==', caller.facultyId);
+
+        const [
+          challengerClanSnap,
+          defenderClanSnap,
+          callerMemberSnap,
+          facBattlesSnap,
+          ...lineupMemberSnaps
+        ] = await Promise.all([
+          tx.get(challengerClanRef),
+          tx.get(defenderClanRef),
+          tx.get(callerMemberRef),
+          tx.get(facultyBattlesQuery),
+          ...lineupMemberRefs.map((r) => tx.get(r)),
+        ]);
+
+        if (!challengerClanSnap.exists) {
+          throw new HttpError(404, 'Klan izazivača nije pronađen.');
+        }
+        if (!defenderClanSnap.exists) {
+          throw new HttpError(404, 'Protivnički klan nije pronađen.');
+        }
+        if (!callerMemberSnap.exists) {
+          throw new HttpError(403, 'Nisi verifikovani član klana izazivača.');
+        }
+
+        const challengerClan = challengerClanSnap.data() as ClanDoc;
+        const defenderClan = defenderClanSnap.data() as ClanDoc;
+
+        if (challengerClan.facultyId !== defenderClan.facultyId) {
+          throw new HttpError(400, 'Klan bitke se mogu igrati isključivo unutar istog fakulteta.');
+        }
+
+        const memberByUid = new Map<string, { uid: string; username: string }>();
+        for (const snap of lineupMemberSnaps) {
+          if (snap.exists) {
+            const data = snap.data() as { uid: string; username: string };
+            memberByUid.set(data.uid, data);
+          }
+        }
+
+        const verifiedChallengerLineup: BattleLineupSlot[] = challengerLineup.map((slot, idx) => {
+          const member = memberByUid.get(slot.uid);
+          if (!member) {
+            throw new HttpError(400, `Igrač ${slot.username || slot.uid} nije član tvog klana.`);
+          }
+          return {
+            boardNumber: idx + 1,
+            uid: member.uid,
+            username: member.username,
+          };
+        });
+
+        const cooldownCutoff = nowMs - 48 * 3600 * 1000;
+        const todayBelgrade = getBelgradeDateString(nowMs);
+        let rivalBattlesToday = 0;
+
+        for (const docSnap of facBattlesSnap.docs) {
+          const b = docSnap.data() as ClanBattleDoc;
+          const bCreatedMs = b.createdAtMs ?? readTimestampMs(b.createdAt);
+
+          const isSamePair =
+            (b.challengerClanId === challengerClan.id && b.defenderClanId === defenderClan.id) ||
+            (b.challengerClanId === defenderClan.id && b.defenderClanId === challengerClan.id);
+
+          if (!defenderClan.isStarterRival && !b.isRivalSimulation && isSamePair && bCreatedMs > cooldownCutoff) {
+            throw new HttpError(
+              429,
+              'Između ova dva klana važi pauza od 48 sati pre novog izazova.',
+            );
+          }
+
+          if (
+            defenderClan.isStarterRival &&
+            b.isRivalSimulation &&
+            b.challengerClanId === challengerClan.id &&
+            bCreatedMs > 0 &&
+            getBelgradeDateString(bCreatedMs) === todayBelgrade
+          ) {
+            rivalBattlesToday++;
+          }
+        }
+
+        if (defenderClan.isStarterRival && rivalBattlesToday >= 3) {
+          throw new HttpError(
+            429,
+            'Dostignut je dnevni limit od 3 bitke protiv starter rivala za tvoj klan.',
+          );
+        }
+
+        const battleId = crypto.randomUUID();
+        const generatedBoards = generateBattleBoardsSeed(battleId);
+        const isRivalSim = Boolean(defenderClan.isStarterRival);
+
+        const defenderLineup: BattleLineupSlot[] = isRivalSim
+          ? Array.from({ length: 5 }, (_, idx) => ({
+              boardNumber: idx + 1,
+              uid: `bot_${defenderClan.id}_${idx + 1}`,
+              username: `${defenderClan.name.split(' ')[0]}_${idx + 1}`,
+            }))
+          : [];
+
+        const participantSet = new Set<string>([
+          callerUid,
+          challengerClan.captainId,
+          defenderClan.captainId,
+          ...verifiedChallengerLineup.map((s) => s.uid),
+        ]);
+
+        const battleDoc: ClanBattleDoc = {
+          id: battleId,
+          facultyId: challengerClan.facultyId,
+          challengerClanId: challengerClan.id,
+          defenderClanId: defenderClan.id,
+          challengerClanName: challengerClan.name,
+          defenderClanName: defenderClan.name,
+          challengerSubtitle: formatClanSubtitle(
+            challengerClan.departmentName,
+            challengerClan.studyYear,
+          ),
+          defenderSubtitle: formatClanSubtitle(defenderClan.departmentName, defenderClan.studyYear),
+          challengerYear: challengerClan.studyYear,
+          defenderYear: defenderClan.studyYear,
+          challengerCaptainId: challengerClan.captainId,
+          defenderCaptainId: defenderClan.captainId,
+          participantUids: Array.from(participantSet).slice(0, 12),
+          challengerLineup: verifiedChallengerLineup,
+          defenderLineup,
+          status: isRivalSim ? 'active' : 'pending_accept',
+          challengerScore: 0,
+          defenderScore: 0,
+          winnerClanId: '',
+          pointsAwarded: 0,
+          isPlayoff: false,
+          isRivalSimulation: isRivalSim,
+          expiresAt: new Date(nowMs + 24 * 3600 * 1000).toISOString(),
+          createdAtMs: nowMs,
+        };
+
+        const battleRef = db.collection('clan_battles').doc(battleId);
+        tx.set(battleRef, {
+          ...battleDoc,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        const boardDocs: BattleBoardDoc[] = generatedBoards.map((gb) => {
+          const cSlot = verifiedChallengerLineup[gb.boardNumber - 1];
+          const dSlot = defenderLineup[gb.boardNumber - 1];
+
+          let defenderPoints = 0;
+          let defenderTimeMs = 0;
+          let boardStatus: BattleBoardDoc['status'] = 'pending';
+
+          if (isRivalSim) {
+            const sim = computeDeterministicRivalScore(
+              battleId,
+              gb.boardNumber,
+              gb.gameType,
+              defenderClan.studyYear,
+            );
+            defenderPoints = sim.points;
+            defenderTimeMs = sim.timeMs;
+            boardStatus = 'defender_done';
+          }
+
+          const boardDoc: BattleBoardDoc = {
+            boardNumber: gb.boardNumber,
+            gameType: gb.gameType,
+            gameSeed: gb.gameSeed,
+            challengerUserId: cSlot.uid,
+            challengerUsername: cSlot.username,
+            defenderUserId: dSlot?.uid ?? `tbd_${gb.boardNumber}`,
+            defenderUsername: dSlot?.username ?? 'Čeka se postava',
+            challengerPoints: 0,
+            challengerTimeMs: 0,
+            defenderPoints,
+            defenderTimeMs,
+            winnerSide: 'pending',
+            status: boardStatus,
+          };
+
+          const boardRef = battleRef.collection('boards').doc(String(gb.boardNumber));
+          tx.set(boardRef, {
+            ...boardDoc,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          return boardDoc;
+        });
+
+        return { battle: battleDoc, boards: boardDocs };
+      });
+    },
+
     async getBattleStartEligibility(battleId, boardNumber, gameType, uid, nowMs) {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const boardRef = battleRef.collection('boards').doc(String(boardNumber));
@@ -341,6 +738,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
                 .collection('members')
                 .doc(uid)
             : null;
+
         const memberSnap = memberRef ? await tx.get(memberRef) : null;
 
         const out = mutator(session);
@@ -355,21 +753,25 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           userProfile &&
           typeof out.awardPoints === 'number'
         ) {
+          const xpBonus = 15 + out.awardPoints;
           const nextProg = computeNextUserProgress(
             userProfile,
             {
-              addXp: 15 + out.awardPoints,
+              addXp: xpBonus,
               gameType: session.gameType,
               score: out.awardPoints,
               won: out.awardWon ?? out.awardPoints > 0,
             },
             nowMs,
           );
-          patch.practiceSettled = true;
-          tx.update(userRef!, {
+
+          const userUpdates: Record<string, unknown> = {
             ...nextProg,
             updatedAt: FieldValue.serverTimestamp(),
-          });
+          };
+
+          patch.practiceSettled = true;
+          tx.update(userRef!, userUpdates);
           if (memberRef && memberSnap?.exists) {
             tx.update(memberRef, { level: nextProg.level });
           }
@@ -457,7 +859,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const callerRef = db.collection('users_public').doc(callerUid);
 
-      await db.runTransaction(async (tx) => {
+      return db.runTransaction(async (tx) => {
         const [battleSnap, callerSnap] = await Promise.all([
           tx.get(battleRef),
           tx.get(callerRef),
@@ -520,6 +922,13 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
+
+        return {
+          ...battle,
+          defenderLineup: verifiedLineup,
+          participantUids: mergedParticipants,
+          status: 'active',
+        };
       });
     },
 
@@ -1045,3 +1454,4 @@ export function createFirestoreStore(db: Firestore): ServerStore {
     },
   };
 }
+

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import type { MiniGameType, StudyYear } from '../shared/types.ts';
 import {
-  ASOCIJACIJE_SETS,
+  ASOCIJACIJE_TEST_FIXTURES,
+  type AsocijacijaSet,
   SERBIAN_DICTIONARY_RAW,
-  SPOJNICE_SETS,
+  SPOJNICE_TEST_FIXTURES,
+  type SpojniceSet,
 } from './serbianData.ts';
 
 let ephemeralDevSecret: string | null = null;
@@ -24,13 +26,17 @@ export function getGameHmacSecret(env: NodeJS.ProcessEnv = process.env): string 
   return ephemeralDevSecret;
 }
 
+export function hmacSeedDigest(input: string): Buffer {
+  return crypto.createHmac('sha256', getGameHmacSecret()).update(input).digest();
+}
+
+export function hmacSeedHex(input: string): string {
+  return hmacSeedDigest(input).toString('hex');
+}
+
 export function generateOpaqueSessionId(prefix: string): string {
   const raw = crypto.randomBytes(16).toString('hex');
-  const mac = crypto
-    .createHmac('sha256', getGameHmacSecret())
-    .update(`${prefix}:${raw}`)
-    .digest('hex')
-    .slice(0, 12);
+  const mac = hmacSeedHex(`${prefix}:${raw}`).slice(0, 12);
   return `${prefix}_${raw}_${mac}`;
 }
 
@@ -76,29 +82,44 @@ interface DictEntry {
   ascii: string;
 }
 
-const DICTIONARY_ENTRIES: DictEntry[] = Array.from(
-  new Set(SERBIAN_DICTIONARY_RAW.map((w) => w.trim().toLowerCase())),
-)
-  .map((word) => ({
-    word,
-    tokens: tokenizeSerbianWord(word),
-    ascii: normalizeAsciiSerbian(word),
-  }))
-  .filter((e) => e.tokens.length >= 3 && e.tokens.length <= 12);
+function buildDictionaryIndex(extraWords: string[] = []): {
+  entries: DictEntry[];
+  wordSet: Set<string>;
+  asciiMap: Map<string, string>;
+} {
+  const combined = Array.from(
+    new Set([...SERBIAN_DICTIONARY_RAW, ...extraWords].map((w) => w.trim().toLowerCase())),
+  );
+  const entries: DictEntry[] = combined
+    .map((word) => ({
+      word,
+      tokens: tokenizeSerbianWord(word),
+      ascii: normalizeAsciiSerbian(word),
+    }))
+    .filter((e) => e.tokens.length >= 3 && e.tokens.length <= 12);
 
-const DICT_WORD_SET = new Set(DICTIONARY_ENTRIES.map((e) => e.word));
-const DICT_ASCII_MAP = new Map<string, string>();
-for (const entry of DICTIONARY_ENTRIES) {
-  if (!DICT_ASCII_MAP.has(entry.ascii)) {
-    DICT_ASCII_MAP.set(entry.ascii, entry.word);
+  const wordSet = new Set(entries.map((e) => e.word));
+  const asciiMap = new Map<string, string>();
+  for (const entry of entries) {
+    if (!asciiMap.has(entry.ascii)) {
+      asciiMap.set(entry.ascii, entry.word);
+    }
   }
+  return { entries, wordSet, asciiMap };
 }
 
-// Deterministic PRNG from string seed
-function mulberry32(seedStr: string): () => number {
+const BASE_DICT = buildDictionaryIndex();
+
+function getDictIndex(extraWords?: string[]) {
+  if (!extraWords || extraWords.length === 0) return BASE_DICT;
+  return buildDictionaryIndex(extraWords);
+}
+
+// Deterministic PRNG seeded by secret HMAC-SHA256 hex
+function mulberry32(seedHex: string): () => number {
   let h = 2166136261 >>> 0;
-  for (let i = 0; i < seedStr.length; i++) {
-    h ^= seedStr.charCodeAt(i);
+  for (let i = 0; i < seedHex.length; i++) {
+    h ^= seedHex.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
   let a = h >>> 0;
@@ -109,6 +130,10 @@ function mulberry32(seedStr: string): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+function createSecretRng(purposeAndSeed: string): () => number {
+  return mulberry32(hmacSeedHex(purposeAndSeed));
 }
 
 function shuffleWithRng<T>(arr: T[], rng: () => number): T[] {
@@ -140,9 +165,10 @@ function canFormFromRack(wordTokens: string[], rack: string[]): boolean {
 const VOWELS = ['a', 'e', 'i', 'o', 'u'];
 const CONSONANTS = ['r', 's', 't', 'n', 'k', 'l', 'm', 'p', 'v', 'd', 'j', 'b', 'g', 'z', 'č', 'š', 'lj', 'nj'];
 
-export function generateSlagalicaSeed(seedId: string) {
-  const rng = mulberry32(`slagalica:${seedId}`);
-  const longWords = DICTIONARY_ENTRIES.filter((e) => e.tokens.length >= 8 && e.tokens.length <= 12);
+export function generateSlagalicaSeed(seedId: string, extraWords?: string[]) {
+  const dict = getDictIndex(extraWords);
+  const rng = createSecretRng(`slagalica:${seedId}`);
+  const longWords = dict.entries.filter((e) => e.tokens.length >= 8 && e.tokens.length <= 12);
   const anchor = longWords[Math.floor(rng() * longWords.length)];
   const rack = [...anchor.tokens];
 
@@ -156,7 +182,7 @@ export function generateSlagalicaSeed(seedId: string) {
   let bestWord = anchor.word;
   let maxTileLength = anchor.tokens.length;
 
-  for (const entry of DICTIONARY_ENTRIES) {
+  for (const entry of dict.entries) {
     if (entry.tokens.length > maxTileLength && canFormFromRack(entry.tokens, letters)) {
       maxTileLength = entry.tokens.length;
       bestWord = entry.word;
@@ -175,7 +201,9 @@ export function validateSlagalicaWord(
   submittedWord: string,
   maxTileLength: number,
   bestWord: string,
+  extraWords?: string[],
 ) {
+  const dict = getDictIndex(extraWords);
   const clean = submittedWord.trim().toLowerCase();
   const tokens = tokenizeSerbianWord(clean);
 
@@ -198,7 +226,7 @@ export function validateSlagalicaWord(
   }
 
   const normalized = normalizeAsciiSerbian(clean);
-  const existsInDict = DICT_WORD_SET.has(clean) || DICT_ASCII_MAP.has(normalized);
+  const existsInDict = dict.wordSet.has(clean) || dict.asciiMap.has(normalized);
   if (!existsInDict) {
     return {
       valid: false,
@@ -226,7 +254,7 @@ const MEDIUM_NUMBERS = [10, 15, 20];
 const LARGE_NUMBERS = [25, 50, 75, 100];
 
 export function generateMojBrojSeed(seedId: string) {
-  const rng = mulberry32(`moj_broj:${seedId}`);
+  const rng = createSecretRng(`moj_broj:${seedId}`);
   const singles = Array.from({ length: 4 }, () => Math.floor(rng() * 9) + 1);
   const medium = MEDIUM_NUMBERS[Math.floor(rng() * MEDIUM_NUMBERS.length)];
   const large = LARGE_NUMBERS[Math.floor(rng() * LARGE_NUMBERS.length)];
@@ -452,9 +480,13 @@ export function evaluateMojBrojExpression(
 // ---------------------------------------------------------------------------
 // 3. SPOJNICE
 // ---------------------------------------------------------------------------
-export function generateSpojniceSeed(seedId: string) {
-  const rng = mulberry32(`spojnice:${seedId}`);
-  const set = SPOJNICE_SETS[Math.floor(rng() * SPOJNICE_SETS.length)];
+export function generateSpojniceSeed(
+  seedId: string,
+  sets: SpojniceSet[] = SPOJNICE_TEST_FIXTURES,
+) {
+  const pool = sets.length > 0 ? sets : SPOJNICE_TEST_FIXTURES;
+  const rng = createSecretRng(`spojnice:${seedId}`);
+  const set = pool[Math.floor(rng() * pool.length)];
   const leftItems = set.pairs.map((p) => p.left);
   const rightItems = shuffleWithRng(
     set.pairs.map((p) => p.right),
@@ -469,12 +501,17 @@ export function generateSpojniceSeed(seedId: string) {
   };
 }
 
-export function checkSpojniceStep(setId: string, leftText: string, rightText: string): {
+export function checkSpojniceStep(
+  setId: string,
+  leftText: string,
+  rightText: string,
+  sets: SpojniceSet[] = SPOJNICE_TEST_FIXTURES,
+): {
   validLeft: boolean;
   validRight: boolean;
   correct: boolean;
 } {
-  const set = SPOJNICE_SETS.find((s) => s.id === setId);
+  const set = sets.find((s) => s.id === setId) ?? SPOJNICE_TEST_FIXTURES.find((s) => s.id === setId);
   if (!set) {
     throw new Error('Nepoznata Spojnica.');
   }
@@ -490,8 +527,9 @@ export function checkSpojniceStep(setId: string, leftText: string, rightText: st
 export function gradeSpojniceMatches(
   setId: string,
   attempts: Array<{ leftText: string; rightText: string }>,
+  sets: SpojniceSet[] = SPOJNICE_TEST_FIXTURES,
 ) {
-  const set = SPOJNICE_SETS.find((s) => s.id === setId);
+  const set = sets.find((s) => s.id === setId) ?? SPOJNICE_TEST_FIXTURES.find((s) => s.id === setId);
   if (!set) {
     return { points: 0, correctCount: 0, results: [], allPairs: [] };
   }
@@ -529,7 +567,7 @@ export const SKOCKO_SYMBOLS = ['skocko', 'tref', 'pik', 'herc', 'karo', 'zvezda'
 export type SkockoSymbol = (typeof SKOCKO_SYMBOLS)[number];
 
 export function createSkockoSecret(seedId: string): SkockoSymbol[] {
-  const rng = mulberry32(`skocko:${seedId}`);
+  const rng = createSecretRng(`skocko:${seedId}`);
   return Array.from(
     { length: 4 },
     () => SKOCKO_SYMBOLS[Math.floor(rng() * SKOCKO_SYMBOLS.length)],
@@ -591,9 +629,13 @@ function normalizeGuess(text: string): string {
   return normalizeAsciiSerbian(text).replace(/[^a-z0-9]/g, '');
 }
 
-export function generateAsocijacijeSeed(seedId: string) {
-  const rng = mulberry32(`asocijacije:${seedId}`);
-  const set = ASOCIJACIJE_SETS[Math.floor(rng() * ASOCIJACIJE_SETS.length)];
+export function generateAsocijacijeSeed(
+  seedId: string,
+  sets: AsocijacijaSet[] = ASOCIJACIJE_TEST_FIXTURES,
+) {
+  const pool = sets.length > 0 ? sets : ASOCIJACIJE_TEST_FIXTURES;
+  const rng = createSecretRng(`asocijacije:${seedId}`);
+  const set = pool[Math.floor(rng() * pool.length)];
   return {
     setId: set.id,
     title: set.title,
@@ -601,8 +643,13 @@ export function generateAsocijacijeSeed(seedId: string) {
   };
 }
 
-export function getAsocijacijeClue(setId: string, col: 'A' | 'B' | 'V' | 'G', rowIdx: number) {
-  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+export function getAsocijacijeClue(
+  setId: string,
+  col: 'A' | 'B' | 'V' | 'G',
+  rowIdx: number,
+  sets: AsocijacijaSet[] = ASOCIJACIJE_TEST_FIXTURES,
+) {
+  const set = sets.find((s) => s.id === setId) ?? ASOCIJACIJE_TEST_FIXTURES.find((s) => s.id === setId);
   if (!set) throw new Error('Nepoznata Asocijacija.');
   if (!Number.isInteger(rowIdx) || rowIdx < 0 || rowIdx > 3) {
     throw new Error('Nevažeće polje.');
@@ -614,8 +661,9 @@ export function checkAsocijacijeGuess(
   setId: string,
   target: 'A' | 'B' | 'V' | 'G' | 'FINAL',
   guess: string,
+  sets: AsocijacijaSet[] = ASOCIJACIJE_TEST_FIXTURES,
 ): { correct: boolean; canonicalAnswer?: string } {
-  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+  const set = sets.find((s) => s.id === setId) ?? ASOCIJACIJE_TEST_FIXTURES.find((s) => s.id === setId);
   if (!set) throw new Error('Nepoznata Asocijacija.');
   const norm = normalizeGuess(guess);
   if (!norm) return { correct: false };
@@ -667,8 +715,11 @@ export function calculateAsocijacijePoints(
   return points;
 }
 
-export function getAsocijacijeRevealAll(setId: string) {
-  const set = ASOCIJACIJE_SETS.find((s) => s.id === setId);
+export function getAsocijacijeRevealAll(
+  setId: string,
+  sets: AsocijacijaSet[] = ASOCIJACIJE_TEST_FIXTURES,
+) {
+  const set = sets.find((s) => s.id === setId) ?? ASOCIJACIJE_TEST_FIXTURES.find((s) => s.id === setId);
   if (!set) throw new Error('Nepoznata Asocijacija.');
   return {
     A: set.columns.A.answers[0],
@@ -693,7 +744,7 @@ export function generateBattleBoardsSeed(battleId: string): Array<{
   gameType: MiniGameType;
   gameSeed: Record<string, unknown>;
 }> {
-  const rng = mulberry32(`battle:${battleId}`);
+  const rng = createSecretRng(`battle:${battleId}`);
   const allGames: MiniGameType[] = ['slagalica', 'moj_broj', 'spojnice', 'skocko', 'asocijacije'];
   const assigned = shuffleWithRng(allGames, rng);
 
@@ -709,7 +760,7 @@ export function generateBattleBoardsSeed(battleId: string): Array<{
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Rival Simulation (uses Firestore clan studyYear on server)
+// Deterministic Rival Simulation (HMAC-SHA256 keyed with server secret)
 // ---------------------------------------------------------------------------
 export function computeDeterministicRivalScore(
   battleId: string,
@@ -717,10 +768,7 @@ export function computeDeterministicRivalScore(
   gameType: MiniGameType,
   rivalYear: StudyYear | number,
 ): { points: number; timeMs: number } {
-  const hash = crypto
-    .createHash('sha256')
-    .update(`rival:${battleId}:${boardNumber}:${gameType}`)
-    .digest();
+  const hash = hmacSeedDigest(`rival:${battleId}:${boardNumber}:${gameType}`);
   const yearBonus = Math.min(6, Math.max(1, Number(rivalYear) || 2));
 
   const maxMap: Record<MiniGameType, number> = {

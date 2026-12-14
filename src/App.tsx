@@ -14,6 +14,7 @@ import {
   LogIn,
   LogOut,
   Map as MapIcon,
+  ShieldCheck,
   Swords,
   Trophy,
   User as UserIcon,

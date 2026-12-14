@@ -154,6 +154,7 @@ export interface ClanBattleDoc {
   isPlayoff: boolean;
   isRivalSimulation: boolean;
   expiresAt: string;
+  createdAtMs?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -202,3 +203,39 @@ export interface PlayoffTournamentDoc {
   matches: PlayoffMatchEntry[];
   updatedAt?: unknown;
 }
+
+export interface SpojnicePair {
+  left: string;
+  right: string;
+}
+
+export interface SpojniceSetData {
+  id: string;
+  title: string;
+  category: string;
+  pairs: SpojnicePair[];
+  active?: boolean;
+  createdAt?: unknown;
+  createdBy?: string;
+}
+
+export interface AsocijacijaColumnData {
+  clues: [string, string, string, string];
+  answers: string[];
+}
+
+export interface AsocijacijaSetData {
+  id: string;
+  title: string;
+  columns: {
+    A: AsocijacijaColumnData;
+    B: AsocijacijaColumnData;
+    V: AsocijacijaColumnData;
+    G: AsocijacijaColumnData;
+  };
+  finalAnswers: string[];
+  active?: boolean;
+  createdAt?: unknown;
+  createdBy?: string;
+}
+

@@ -4,6 +4,7 @@ import {
   calculateSkockoPoints,
   checkAsocijacijeGuess,
   checkSpojniceStep,
+  computeDeterministicRivalScore,
   createSkockoSecret,
   evaluateMojBrojExpression,
   generateAsocijacijeSeed,
@@ -208,6 +209,67 @@ describe('Security configuration & battle board seeding', () => {
     expect(new Set(boards.map((b) => b.gameType)).size).toBe(5);
     for (const b of boards) {
       expect(b.gameSeed).toEqual({ seedKey: `battle_123_b${b.boardNumber}` });
+    }
+  });
+
+  it('produces completely different puzzles, board orders, and rival scores without the server HMAC secret', () => {
+    const prevSecret = process.env.GAME_HMAC_SECRET;
+    try {
+      const customAsocPool = Array.from({ length: 8 }, (_, idx) => ({
+        ...ASOCIJACIJE_SETS[0],
+        id: `asoc_custom_${idx}`,
+        title: `Set ${idx}`,
+      }));
+
+      // Snapshot without fixed GAME_HMAC_SECRET (ephemeral dev secret)
+      delete process.env.GAME_HMAC_SECRET;
+      const noSecretSlag = generateSlagalicaSeed('public_seed_123');
+      const noSecretMb = generateMojBrojSeed('public_seed_123');
+      const noSecretSk = createSkockoSecret('public_seed_123');
+      const noSecretSp = generateSpojniceSeed('public_seed_123');
+      const noSecretAsoc = ['s1', 's2', 's3', 's4'].map(
+        (k) => generateAsocijacijeSeed(k, customAsocPool).setId,
+      );
+      const noSecretBoards = ['b1', 'b2', 'b3'].map((b) =>
+        generateBattleBoardsSeed(b).map((x) => x.gameType),
+      );
+      const noSecretRival = [1, 2, 3, 4].map((n) =>
+        computeDeterministicRivalScore('b1', n, 'slagalica', 2),
+      );
+
+      // Snapshot with real production HMAC secret A
+      process.env.GAME_HMAC_SECRET = 'prod_secret_alpha_key_0123456789abcdef';
+      const secretASlag = generateSlagalicaSeed('public_seed_123');
+      const secretAMb = generateMojBrojSeed('public_seed_123');
+      const secretASk = createSkockoSecret('public_seed_123');
+      const secretASp = generateSpojniceSeed('public_seed_123');
+      const secretAAsoc = ['s1', 's2', 's3', 's4'].map(
+        (k) => generateAsocijacijeSeed(k, customAsocPool).setId,
+      );
+      const secretABoards = ['b1', 'b2', 'b3'].map((b) =>
+        generateBattleBoardsSeed(b).map((x) => x.gameType),
+      );
+      const secretARival = [1, 2, 3, 4].map((n) =>
+        computeDeterministicRivalScore('b1', n, 'slagalica', 2),
+      );
+
+      // Snapshot with different secret B
+      process.env.GAME_HMAC_SECRET = 'prod_secret_bravo_key_fedcba9876543210';
+      const secretBMb = generateMojBrojSeed('public_seed_123');
+      const secretBSk = createSkockoSecret('public_seed_123');
+
+      expect(secretASlag.letters).not.toEqual(noSecretSlag.letters);
+      expect(secretAMb).not.toEqual(noSecretMb);
+      expect(secretASk).not.toEqual(noSecretSk);
+      expect(secretASp.rightItems).not.toEqual(noSecretSp.rightItems);
+      expect(secretAAsoc).not.toEqual(noSecretAsoc);
+      expect(secretABoards).not.toEqual(noSecretBoards);
+      expect(secretARival).not.toEqual(noSecretRival);
+      expect(secretAMb).not.toEqual(secretBMb);
+      expect(secretASk).not.toEqual(secretBSk);
+    } finally {
+      if (prevSecret === undefined) delete process.env.GAME_HMAC_SECRET;
+      else process.env.GAME_HMAC_SECRET = prevSecret;
     }
   });
 });

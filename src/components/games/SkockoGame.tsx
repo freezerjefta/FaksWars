@@ -43,7 +43,7 @@ export function SkockoGame({ battleContext, onComplete }: Props) {
       '/api/game/skocko/start',
       {
         method: 'POST',
-        body: JSON.stringify(battleContext ?? { mode: 'practice' }),
+        body: JSON.stringify(battleContext ?? {}),
       },
     )
       .then((data) => {
