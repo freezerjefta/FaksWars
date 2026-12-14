@@ -46,6 +46,7 @@ import {
 } from './services/firestoreService';
 import { ClanBattlesAndPlayoffView } from './components/ClanBattlesAndPlayoffView';
 import { CrestBuilderModal } from './components/CrestBuilderModal';
+import { InstallPromptModal } from './components/InstallPromptModal';
 import { LeaderboardsView } from './components/LeaderboardsView';
 import { NoviSadMap } from './components/NoviSadMap';
 import { OnboardingModal } from './components/OnboardingModal';
@@ -114,6 +115,22 @@ export default function App() {
   const [showCrestModal, setShowCrestModal] = useState(false);
   const [authError, setAuthError] = useState('');
   const [popupBlocked, setPopupBlocked] = useState(false);
+  const [showInstallModal, setShowInstallModal] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const param = new URLSearchParams(window.location.search).get('install');
+    return param === '1' || param === 'true';
+  });
+
+  function handleCloseInstallModal() {
+    setShowInstallModal(false);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('install')) {
+        url.searchParams.delete('install');
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+    }
+  }
 
   const loadWorldData = useCallback(async (userProfile: UserProfilePublic | null) => {
     try {
@@ -508,6 +525,10 @@ export default function App() {
           onSave={handleSaveCrest}
           onClose={() => setShowCrestModal(false)}
         />
+      )}
+
+      {showInstallModal && (
+        <InstallPromptModal onClose={handleCloseInstallModal} />
       )}
 
       <OfflineIndicator />
