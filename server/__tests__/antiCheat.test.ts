@@ -15,6 +15,8 @@ import {
   DEFAULT_GAME_STATS,
 } from '../../shared/noviSadData.ts';
 import { createApiApp, type AuthVerifier } from '../app.ts';
+import { createFirestoreContentProvider } from '../contentCache.ts';
+import { HttpError } from '../httpError.ts';
 import { ASOCIJACIJE_SETS, SPOJNICE_SETS } from '../serbianData.ts';
 import { InMemoryServerStore } from './inMemoryStore.ts';
 
@@ -645,5 +647,76 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(rules).toContain('incoming().xp == 0');
     expect(rules).toContain('incoming().achievements.size() == 0');
     expect(rules).toContain('isInitialGameStats(incoming().gameStats)');
+
+    // usernames enforces max 1 username per user via atomic users_public link
+    expect(rules).toContain('!exists(/databases/$(database)/documents/users_public/$(request.auth.uid))');
+    expect(rules).toContain('existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid))');
+    expect(rules).toContain('getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.usernameLower == usernameLower');
+  });
+
+  it('throws 503 in production when game_content has no active sets instead of using TEST_FIXTURES', async () => {
+    const emptyDb = {
+      collection() {
+        return {
+          where() {
+            return {
+              async get() {
+                return { docs: [] };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as import('firebase-admin/firestore').Firestore;
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const provider = createFirestoreContentProvider(emptyDb);
+      await expect(provider.getActiveContent(1_700_000_000_000)).rejects.toMatchObject({
+        status: 503,
+        message: 'Sadržaj igre trenutno nije dostupan',
+      });
+
+      // Verify HTTP route propagates 503 status and exact message
+      const prodStore = new InMemoryServerStore();
+      prodStore.getActiveContent = (ts) => provider.getActiveContent(ts);
+      const prodApp = createApiApp({
+        auth: authVerifier,
+        store: prodStore,
+        now: () => fakeNow,
+      });
+      const prodServer = await new Promise<http.Server>((resolve) => {
+        const s = prodApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const addr = prodServer.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const r = await fetch(`http://127.0.0.1:${port}/api/game/spojnice/start`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer token_p1',
+          },
+          body: '{}',
+        });
+        expect(r.status).toBe(503);
+        const body = (await r.json()) as { error?: string };
+        expect(body.error).toBe('Sadržaj igre trenutno nije dostupan');
+      } finally {
+        await new Promise<void>((resolve) => prodServer.close(() => resolve()));
+      }
+
+      // Non-production keeps test fixtures fallback
+      process.env.NODE_ENV = 'test';
+      const devProvider = createFirestoreContentProvider(emptyDb);
+      const devContent = await devProvider.getActiveContent(1_700_000_000_000);
+      expect(devContent.spojniceSets.length).toBeGreaterThan(0);
+      expect(devContent.asocijacijeSets.length).toBeGreaterThan(0);
+      expect(new HttpError(503, 'test').status).toBe(503);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+    }
   });
 });

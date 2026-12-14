@@ -90,7 +90,7 @@ export class InMemoryServerStore implements ServerStore {
     return {
       spojniceSets: structuredClone(spojniceSets),
       asocijacijeSets: structuredClone(asocijacijeSets),
-      extraWords: [],
+      extraWords: [] as string[],
       loadedAt: nowMs,
     };
   }

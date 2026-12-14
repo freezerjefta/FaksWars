@@ -14,7 +14,6 @@ import {
   LogIn,
   LogOut,
   Map as MapIcon,
-  ShieldCheck,
   Swords,
   Trophy,
   User as UserIcon,
@@ -296,20 +295,20 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen text-[#2A1D12] flex flex-col">
+    <div className="min-h-screen w-full overflow-x-clip text-[#2A1D12] flex flex-col">
       {/* 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 h-14 bg-[#EFE2C8]/92 backdrop-blur-md border-b border-[#B99C72] px-4 sm:px-6 flex items-center justify-between gap-8 shadow-[0_2px_8px_rgba(42,29,18,0.06)]">
+      <header className="sticky top-0 z-40 h-14 w-full bg-[#EFE2C8]/92 backdrop-blur-md border-b border-[#B99C72] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 shadow-[0_2px_8px_rgba(42,29,18,0.06)]">
         {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={() => setActiveTab('map')}
-          className="text-xl font-display font-extrabold tracking-wide text-[#2A1D12] whitespace-nowrap shrink-0 hover:text-[#9E2A2B] transition-colors"
+          className="text-lg sm:text-xl font-display font-extrabold tracking-wide text-[#2A1D12] whitespace-nowrap shrink-0 hover:text-[#9E2A2B] transition-colors"
         >
           FaksWars
         </button>
 
         {/* Zone 2: Single-line Nav Links */}
-        <nav className="hidden md:flex items-center gap-7 text-sm font-semibold">
+        <nav className="hidden md:flex items-center gap-3.5 lg:gap-7 text-xs lg:text-sm font-semibold min-w-0">
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
@@ -330,17 +329,17 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Install & Primary Auth Action */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <PWAInstallButton />
           {!authReady ? (
-            <span className="text-xs text-[#73593E]">Učitavanje...</span>
+            <span className="text-xs text-[#73593E] whitespace-nowrap">Učitavanje...</span>
           ) : firebaseUser ? (
             <button
               type="button"
               onClick={handleLogout}
-              className="px-3.5 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              className="px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
             >
-              <LogOut className="w-3.5 h-3.5" />
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
               Odjavi se
             </button>
           ) : (
@@ -348,9 +347,9 @@ export default function App() {
               type="button"
               disabled={signingIn}
               onClick={handleGoogleLogin}
-              className="px-4 py-2 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm disabled:opacity-60"
+              className="px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm disabled:opacity-60"
             >
-              <LogIn className="w-3.5 h-3.5" />
+              <LogIn className="w-3.5 h-3.5 shrink-0" />
               {signingIn ? 'Prijavljivanje...' : 'Prijavi se'}
             </button>
           )}
@@ -358,7 +357,7 @@ export default function App() {
       </header>
 
       {authError && (
-        <div className="sticky top-14 z-30 max-w-7xl mx-auto w-full px-4 sm:px-6 pt-3">
+        <div className="sticky top-14 z-30 max-w-7xl mx-auto w-full px-3 sm:px-6 pt-3">
           <div className="px-4 py-3 rounded-xl bg-[#FBF3E4] border border-[#9E2A2B]/60 text-xs text-[#7F1D1D] font-medium shadow-md flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1 flex-1 min-w-[200px]">
               <p>{authError}</p>
@@ -390,7 +389,7 @@ export default function App() {
       )}
 
       {/* Main Content Canvas */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 pb-20 md:pb-8">
+      <main className="flex-1 max-w-7xl w-full min-w-0 mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-20 md:pb-8">
         {activeTab === 'map' && (
           <NoviSadMap
             clans={clans}

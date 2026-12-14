@@ -13,10 +13,13 @@ export function PWAInstallButton() {
       <button
         type="button"
         onClick={install}
-        className="px-3 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+        title="Instaliraj aplikaciju"
+        className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
       >
-        <Download className="w-3.5 h-3.5 text-[#9E2A2B]" />
-        Instaliraj aplikaciju
+        <Download className="w-3.5 h-3.5 text-[#9E2A2B] shrink-0" />
+        <span>
+          Instaliraj<span className="hidden lg:inline"> aplikaciju</span>
+        </span>
       </button>
     );
   }
@@ -27,10 +30,13 @@ export function PWAInstallButton() {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="px-3 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          title="Dodaj na ekran"
+          className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#2A1D12] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
         >
-          <Smartphone className="w-3.5 h-3.5 text-[#9E2A2B]" />
-          Dodaj na ekran
+          <Smartphone className="w-3.5 h-3.5 text-[#9E2A2B] shrink-0" />
+          <span>
+            Dodaj<span className="hidden sm:inline"> na ekran</span>
+          </span>
         </button>
 
         {showIOSGuide && (

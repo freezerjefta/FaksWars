@@ -12,6 +12,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -80,7 +81,7 @@ export async function completeStudentOnboarding(
   // Verify username availability
   const usernameRef = doc(db, 'usernames', usernameLower);
   const usernameSnap = await getDoc(usernameRef);
-  if (usernameSnap.exists() && usernameSnap.data().uid !== user.uid) {
+  if (usernameSnap.exists()) {
     throw new Error('Ovo korisničko ime je već zauzeto.');
   }
 
@@ -114,22 +115,24 @@ export async function completeStudentOnboarding(
   };
 
   try {
-    await setDoc(usernameRef, {
+    const batch = writeBatch(db);
+    batch.set(usernameRef, {
       uid: user.uid,
       username: cleanUsername,
       createdAt: serverTimestamp(),
     });
-    await setDoc(doc(db, 'users_private', user.uid), {
+    batch.set(doc(db, 'users_private', user.uid), {
       uid: user.uid,
       email: user.email || `${user.uid}@student.uns.ac.rs`,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    await setDoc(doc(db, 'users_public', user.uid), {
+    batch.set(doc(db, 'users_public', user.uid), {
       ...publicProfile,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `onboarding/${user.uid}`);
   }

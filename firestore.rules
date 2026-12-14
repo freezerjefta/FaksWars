@@ -168,7 +168,9 @@ service cloud.firestore {
         && incoming().achievements.size() == 0
         && isInitialGameStats(incoming().gameStats)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/usernames/$(incoming().usernameLower))
+        && getAfter(/databases/$(database)/documents/usernames/$(incoming().usernameLower)).data.uid == uid;
       allow update: if isOwner(uid)
         && isValidId(uid)
         && isValidUserPublic(incoming(), uid)
@@ -213,7 +215,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Usernames uniqueness index (Immutable once claimed)
+    // Usernames uniqueness index (Immutable once claimed; max 1 username per user)
     // -------------------------------------------------------------------------
     match /usernames/{usernameLower} {
       allow get: if isSignedIn() && isValidShortText(usernameLower, 3, 24);
@@ -227,7 +229,10 @@ service cloud.firestore {
         && isValidShortText(incoming().username, 3, 24)
         && incoming().username.matches('^[a-zA-Z0-9_čćšđžČĆŠĐŽ]+$')
         && incoming().username.lower() == usernameLower
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/users_public/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.usernameLower == usernameLower;
       allow update, delete: if false;
     }
 

@@ -1,4 +1,5 @@
 import type { Firestore } from 'firebase-admin/firestore';
+import { HttpError } from './httpError.ts';
 import {
   ASOCIJACIJE_TEST_FIXTURES,
   type AsocijacijaSet,
@@ -48,6 +49,13 @@ export function createFirestoreContentProvider(db: Firestore) {
       } else if (type === 'slagalica_word' && typeof data.word === 'string') {
         extraWords.push(data.word.trim().toLowerCase());
       }
+    }
+
+    if (
+      process.env.NODE_ENV === 'production' &&
+      (spojniceSets.length === 0 || asocijacijeSets.length === 0)
+    ) {
+      throw new HttpError(503, 'Sadržaj igre trenutno nije dostupan');
     }
 
     const bundle: ActiveGameContent = {

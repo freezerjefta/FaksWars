@@ -30,14 +30,9 @@ import {
   generateBattleBoardsSeed,
   type SkockoSymbol,
 } from './gameEngine.ts';
+import { HttpError } from './httpError.ts';
 
-export class HttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+export { HttpError };
 
 export type AsocijacijeTarget = 'A' | 'B' | 'V' | 'G' | 'FINAL';
 

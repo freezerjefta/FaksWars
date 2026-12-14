@@ -13,12 +13,12 @@
    - `POST /api/clan/join` atomically creates the clan (making the founder captain) or joins an existing clan and increments `memberCount` inside a Firestore transaction.
    - Only verified captains may update clan `name` and `crestConfig`.
    - `faculties/{facultyId}` `create` and `update` are restricted exclusively to `isAdmin()`.
-4. **Canonical Friendships & Immutable Usernames**:
-   - `usernames/{usernameLower}` requires `usernameLower == incoming.username.lower()`, regex validation, and denies `update`/`delete` (`if false`).
+4. **Canonical Friendships & Single-Username-Per-User Invariant**:
+   - `usernames/{usernameLower}` requires `usernameLower == incoming.username.lower()`, regex validation, denies `update`/`delete` (`if false`), and requires `!exists(users_public/$(request.auth.uid))` plus atomic `getAfter(users_public/$(request.auth.uid)).data.usernameLower == usernameLower` so one account can never claim more than one username.
    - `friendships/{friendshipId}` requires canonical sorted `participants` and `friendshipId == minUid + '_' + maxUid`, plus verified existence of both `users_public` docs.
 5. **Secret-Keyed Seeds & Externalized Game Content**:
    - All game PRNG seeds (Slagalica, Moj broj, Spojnice, Skočko, Asocijacije, battle board assignments) and `computeDeterministicRivalScore` derive seeds from `HMAC-SHA256(getGameHmacSecret(), input)`. Without `GAME_HMAC_SECRET`, puzzle states and rival scores cannot be reproduced.
-   - `game_content/{setId}` denies all client reads/writes (`allow read, write: if false`). Sets live in Firestore and are loaded into an in-memory server cache (5-minute TTL).
+   - `game_content/{setId}` denies all client reads/writes (`allow read, write: if false`). Sets live in Firestore and are loaded into an in-memory server cache (5-minute TTL). When `NODE_ENV=production` and Firestore has no active sets, the server refuses to fall back to `TEST_FIXTURES` and returns HTTP `503` (`Sadržaj igre trenutno nije dostupan`).
    - Asocijacije enforces a server-side limit of **3 incorrect guesses per column (`A`, `B`, `V`, `G`) and 3 for `FINAL`**, locking exhausted targets.
 6. **Server-Authoritative 5v5 Battles & Playoff**:
    - Clients are completely barred from `create`, `update`, and `delete` on `clan_battles/{battleId}` and `clan_battles/{battleId}/boards/{boardNumber}`, as well as all writes on `playoff_tournaments/{tournamentId}`.
