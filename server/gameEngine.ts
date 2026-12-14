@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import type { MiniGameType, StudyYear } from '../shared/types.ts';
 import {
   ASOCIJACIJE_TEST_FIXTURES,
@@ -7,6 +8,7 @@ import {
   SPOJNICE_TEST_FIXTURES,
   type SpojniceSet,
 } from './serbianData.ts';
+import { SERBIAN_DICT_GZ_BASE64 } from './serbianDictionaryData.ts';
 
 let ephemeralDevSecret: string | null = null;
 
@@ -76,43 +78,95 @@ export function normalizeAsciiSerbian(raw: string): string {
     .replace(/ž/g, 'z');
 }
 
-interface DictEntry {
-  word: string;
-  tokens: string[];
-  ascii: string;
-}
+const SERBIAN_TOKENS = [
+  'a', 'b', 'c', 'č', 'ć', 'd', 'dž', 'đ', 'e', 'f',
+  'g', 'h', 'i', 'j', 'k', 'l', 'lj', 'm', 'n', 'nj',
+  'o', 'p', 'r', 's', 'š', 't', 'u', 'v', 'z', 'ž',
+] as const;
 
-function buildDictionaryIndex(extraWords: string[] = []): {
-  entries: DictEntry[];
-  wordSet: Set<string>;
-  asciiMap: Map<string, string>;
-} {
-  const combined = Array.from(
-    new Set([...SERBIAN_DICTIONARY_RAW, ...extraWords].map((w) => w.trim().toLowerCase())),
-  );
-  const entries: DictEntry[] = combined
-    .map((word) => ({
-      word,
-      tokens: tokenizeSerbianWord(word),
-      ascii: normalizeAsciiSerbian(word),
-    }))
-    .filter((e) => e.tokens.length >= 3 && e.tokens.length <= 12);
+const TOKEN_BIT_INDEX = new Map<string, number>(
+  SERBIAN_TOKENS.map((t, idx) => [t, idx]),
+);
 
-  const wordSet = new Set(entries.map((e) => e.word));
-  const asciiMap = new Map<string, string>();
-  for (const entry of entries) {
-    if (!asciiMap.has(entry.ascii)) {
-      asciiMap.set(entry.ascii, entry.word);
+function computeTokensMask(tokens: string[]): number {
+  let mask = 0;
+  for (const t of tokens) {
+    const bit = TOKEN_BIT_INDEX.get(t);
+    if (bit !== undefined) {
+      mask |= 1 << bit;
     }
   }
-  return { entries, wordSet, asciiMap };
+  return mask >>> 0;
 }
 
-const BASE_DICT = buildDictionaryIndex();
+interface BaseDictIndex {
+  words: string[];
+  masks: Uint32Array;
+  lengths: Uint8Array;
+  wordSet: Set<string>;
+  asciiSet: Set<string>;
+  anchors: Array<{ word: string; tokens: string[] }>;
+}
 
-function getDictIndex(extraWords?: string[]) {
-  if (!extraWords || extraWords.length === 0) return BASE_DICT;
-  return buildDictionaryIndex(extraWords);
+let cachedBaseDict: BaseDictIndex | null = null;
+
+function getBaseDict(): BaseDictIndex {
+  if (cachedBaseDict) return cachedBaseDict;
+
+  const unpacked = zlib
+    .gunzipSync(Buffer.from(SERBIAN_DICT_GZ_BASE64, 'base64'))
+    .toString('utf8')
+    .split('\n');
+
+  const combinedSet = new Set<string>(unpacked);
+  for (const w of SERBIAN_DICTIONARY_RAW) {
+    const clean = w.trim().toLowerCase();
+    if (clean) combinedSet.add(clean);
+  }
+
+  const words = Array.from(combinedSet);
+  const masks = new Uint32Array(words.length);
+  const lengths = new Uint8Array(words.length);
+  const asciiSet = new Set<string>();
+
+  for (let idx = 0; idx < words.length; idx++) {
+    const word = words[idx];
+    asciiSet.add(normalizeAsciiSerbian(word));
+    let mask = 0;
+    let len = 0;
+    for (let i = 0; i < word.length; ) {
+      const two = word.slice(i, i + 2);
+      if (two === 'lj' || two === 'nj' || two === 'dž') {
+        const bit = TOKEN_BIT_INDEX.get(two);
+        if (bit !== undefined) mask |= 1 << bit;
+        len++;
+        i += 2;
+      } else {
+        const bit = TOKEN_BIT_INDEX.get(word[i]);
+        if (bit !== undefined) mask |= 1 << bit;
+        len++;
+        i++;
+      }
+    }
+    masks[idx] = mask >>> 0;
+    lengths[idx] = len;
+  }
+
+  const anchors = Array.from(
+    new Set(SERBIAN_DICTIONARY_RAW.map((w) => w.trim().toLowerCase())),
+  )
+    .map((word) => ({ word, tokens: tokenizeSerbianWord(word) }))
+    .filter((e) => e.tokens.length >= 8 && e.tokens.length <= 12);
+
+  cachedBaseDict = {
+    words,
+    masks,
+    lengths,
+    wordSet: combinedSet,
+    asciiSet,
+    anchors,
+  };
+  return cachedBaseDict;
 }
 
 // Deterministic PRNG seeded by secret HMAC-SHA256 hex
@@ -166,10 +220,9 @@ const VOWELS = ['a', 'e', 'i', 'o', 'u'];
 const CONSONANTS = ['r', 's', 't', 'n', 'k', 'l', 'm', 'p', 'v', 'd', 'j', 'b', 'g', 'z', 'č', 'š', 'lj', 'nj'];
 
 export function generateSlagalicaSeed(seedId: string, extraWords?: string[]) {
-  const dict = getDictIndex(extraWords);
+  const dict = getBaseDict();
   const rng = createSecretRng(`slagalica:${seedId}`);
-  const longWords = dict.entries.filter((e) => e.tokens.length >= 8 && e.tokens.length <= 12);
-  const anchor = longWords[Math.floor(rng() * longWords.length)];
+  const anchor = dict.anchors[Math.floor(rng() * dict.anchors.length)];
   const rack = [...anchor.tokens];
 
   while (rack.length < 12) {
@@ -179,13 +232,40 @@ export function generateSlagalicaSeed(seedId: string, extraWords?: string[]) {
   }
 
   const letters = shuffleWithRng(rack, rng);
+  const rackMask = computeTokensMask(letters);
+  const invRackMask = ~rackMask;
+
   let bestWord = anchor.word;
   let maxTileLength = anchor.tokens.length;
 
-  for (const entry of dict.entries) {
-    if (entry.tokens.length > maxTileLength && canFormFromRack(entry.tokens, letters)) {
-      maxTileLength = entry.tokens.length;
-      bestWord = entry.word;
+  if (maxTileLength < 12) {
+    for (let i = 0; i < dict.words.length; i++) {
+      if (dict.lengths[i] > maxTileLength && (dict.masks[i] & invRackMask) === 0) {
+        const word = dict.words[i];
+        const tokens = tokenizeSerbianWord(word);
+        if (tokens.length > maxTileLength && canFormFromRack(tokens, letters)) {
+          maxTileLength = tokens.length;
+          bestWord = word;
+          if (maxTileLength === 12) break;
+        }
+      }
+    }
+  }
+
+  if (extraWords && extraWords.length > 0 && maxTileLength < 12) {
+    for (const raw of extraWords) {
+      const word = raw.trim().toLowerCase();
+      const tokens = tokenizeSerbianWord(word);
+      if (
+        tokens.length >= 3 &&
+        tokens.length <= 12 &&
+        tokens.length > maxTileLength &&
+        canFormFromRack(tokens, letters)
+      ) {
+        maxTileLength = tokens.length;
+        bestWord = word;
+        if (maxTileLength === 12) break;
+      }
     }
   }
 
@@ -203,7 +283,7 @@ export function validateSlagalicaWord(
   bestWord: string,
   extraWords?: string[],
 ) {
-  const dict = getDictIndex(extraWords);
+  const dict = getBaseDict();
   const clean = submittedWord.trim().toLowerCase();
   const tokens = tokenizeSerbianWord(clean);
 
@@ -226,7 +306,18 @@ export function validateSlagalicaWord(
   }
 
   const normalized = normalizeAsciiSerbian(clean);
-  const existsInDict = dict.wordSet.has(clean) || dict.asciiMap.has(normalized);
+  let existsInDict = dict.wordSet.has(clean) || dict.asciiSet.has(normalized);
+
+  if (!existsInDict && extraWords && extraWords.length > 0) {
+    for (const raw of extraWords) {
+      const ew = raw.trim().toLowerCase();
+      if (ew === clean || normalizeAsciiSerbian(ew) === normalized) {
+        existsInDict = true;
+        break;
+      }
+    }
+  }
+
   if (!existsInDict) {
     return {
       valid: false,

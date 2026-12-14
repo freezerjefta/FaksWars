@@ -43,9 +43,14 @@ describe('Serbian tokenization & Slagalica', () => {
     expect(badRack.valid).toBe(false);
     expect(badRack.points).toBe(0);
 
-    const unknownWord = validateSlagalicaWord(letters, 'stude', 7, 'student');
+    const unknownWord = validateSlagalicaWord(letters, 'stnud', 7, 'student');
     expect(unknownWord.valid).toBe(false);
     expect(unknownWord.points).toBe(0);
+
+    const manastirLetters = ['m', 'a', 'n', 'a', 's', 't', 'i', 'r', 'k', 'o', 'e', 'p'];
+    const manastir = validateSlagalicaWord(manastirLetters, 'manastir', 8, 'manastir');
+    expect(manastir.valid).toBe(true);
+    expect(manastir.points).toBe(26); // 8*2 + 10 bonus
   });
 
   it('generates deterministic Slagalica racks with >= 12 tiles', () => {
