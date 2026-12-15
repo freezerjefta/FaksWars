@@ -3,6 +3,7 @@ import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import {
   BATTLE_ACTIVE_DURATION_MS,
   BATTLE_LINEUP_DURATION_MS,
+  BATTLE_MIN_START_REMAINING_MS,
   DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
@@ -1086,6 +1087,11 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         throw new HttpError(400, 'Bitka trenutno nije aktivna.');
       }
 
+      const battleEndsAtMs = getBattleEndsAtMs(battle);
+      if (battleEndsAtMs - nowMs < BATTLE_MIN_START_REMAINING_MS) {
+        throw new HttpError(400, 'Bitka se završava za manje od 20 sekundi');
+      }
+
       if (board.gameType !== gameType) {
         throw new HttpError(400, 'Tip mini-igre ne odgovara izabranoj tabli.');
       }
@@ -1105,7 +1111,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
 
       return {
         seedKey: `${battleId}_b${boardNumber}`,
-        battleEndsAtMs: getBattleEndsAtMs(battle),
+        battleEndsAtMs,
       };
     },
 

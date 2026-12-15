@@ -865,18 +865,19 @@ describe('Anti-cheat HTTP API enforcement', () => {
       });
       expect(settleB1.status).toBe(200);
 
-      // Moj broj owner starts their board just 5 seconds before 30m deadline
+      // Moj broj owner starts their board 25 seconds before 30m deadline -> durationSec capped to 25
       const mojBrojToken = `token_c${mojBrojBoard.boardNumber}`;
-      fakeNow += BATTLE_ACTIVE_DURATION_MS - 5_000;
+      fakeNow += BATTLE_ACTIVE_DURATION_MS - 25_000;
       const startB2 = await api('/api/game/moj-broj/start', {
         token: mojBrojToken,
         body: { battleId, boardNumber: mojBrojBoard.boardNumber },
       });
       expect(startB2.status).toBe(200);
+      expect(startB2.data.durationSec).toBe(25);
       const s2 = String(startB2.data.sessionId);
 
-      // Advance 6 seconds past endsAt (now >= endsAt)
-      fakeNow += 6_000;
+      // Advance 26 seconds past endsAt (now >= endsAt)
+      fakeNow += 26_000;
 
       // Submitting in-progress session after 30m expires is rejected
       const lateSubmit = await api('/api/game/moj-broj/submit', {
@@ -986,6 +987,60 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(store.clans.get('ftn_siit_y2')!.points).toBe(100);
       expect(store.clans.get('ftn_ra_y2')!.points).toBe(100);
       expect(store.faculties.get('ftn')!.totalPoints).toBe(0);
+    });
+
+    it('caps battle round durationSec to remaining battleEndsAt and rejects start under 20 seconds', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const createdBattle = created.data.battle as ClanBattleDoc;
+      const createdBoards = created.data.boards as BattleBoardDoc[];
+      const battleId = createdBattle.id;
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      const asocijacijeBoard = createdBoards.find((b) => b.gameType === 'asocijacije')!;
+      const skockoBoard = createdBoards.find((b) => b.gameType === 'skocko')!;
+      const slagalicaBoard = createdBoards.find((b) => b.gameType === 'slagalica')!;
+
+      // Move to 45 seconds before battleEndsAt: 90s/75s games must cap to 45s
+      fakeNow += BATTLE_ACTIVE_DURATION_MS - 45_000;
+
+      const asocStart = await api('/api/game/asocijacije/start', {
+        token: `token_c${asocijacijeBoard.boardNumber}`,
+        body: { battleId, boardNumber: asocijacijeBoard.boardNumber },
+      });
+      expect(asocStart.status).toBe(200);
+      expect(asocStart.data.durationSec).toBe(45);
+      expect(store.sessions.get(String(asocStart.data.sessionId))!.durationMs).toBe(45_000);
+
+      const skockoStart = await api('/api/game/skocko/start', {
+        token: `token_c${skockoBoard.boardNumber}`,
+        body: { battleId, boardNumber: skockoBoard.boardNumber },
+      });
+      expect(skockoStart.status).toBe(200);
+      expect(skockoStart.data.durationSec).toBe(45);
+      expect(store.sessions.get(String(skockoStart.data.sessionId))!.durationMs).toBe(45_000);
+
+      // Move to 19 seconds remaining (< 20 seconds): start must be blocked with exact Serbian message
+      fakeNow += 26_000;
+      const blockedStart = await api('/api/game/slagalica/start', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      expect(blockedStart.status).toBe(400);
+      expect(blockedStart.data.error).toBe('Bitka se završava za manje od 20 sekundi');
     });
   });
 

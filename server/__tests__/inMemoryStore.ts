@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   BATTLE_ACTIVE_DURATION_MS,
   BATTLE_LINEUP_DURATION_MS,
+  BATTLE_MIN_START_REMAINING_MS,
   DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
@@ -628,6 +629,12 @@ export class InMemoryServerStore implements ServerStore {
     }
 
     if (battle.status !== 'active') throw new HttpError(400, 'Bitka trenutno nije aktivna.');
+
+    const battleEndsAtMs = getBattleEndsAtMs(battle);
+    if (battleEndsAtMs - nowMs < BATTLE_MIN_START_REMAINING_MS) {
+      throw new HttpError(400, 'Bitka se završava za manje od 20 sekundi');
+    }
+
     if (board.gameType !== gameType) {
       throw new HttpError(400, 'Tip mini-igre ne odgovara izabranoj tabli.');
     }
@@ -644,7 +651,7 @@ export class InMemoryServerStore implements ServerStore {
     if (!isChallenger && !isDefender) {
       throw new HttpError(403, 'Nisi dodeljen ovoj tabli ili je tvoja strana već odigrala.');
     }
-    return { seedKey: `${battleId}_b${boardNumber}`, battleEndsAtMs: getBattleEndsAtMs(battle) };
+    return { seedKey: `${battleId}_b${boardNumber}`, battleEndsAtMs };
   }
 
   async startSession(session: GameSessionDoc, claim: SeedClaimDoc | null, nowMs: number) {

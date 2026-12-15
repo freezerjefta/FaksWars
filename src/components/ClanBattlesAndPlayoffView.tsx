@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   Clock,
   Crown,
@@ -13,6 +14,8 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  BATTLE_ENDING_WARNING_MS,
+  BATTLE_MIN_START_REMAINING_MS,
   calculateBattlePoints,
   formatClanSubtitle,
   MAX_BOARDS_PER_PLAYER,
@@ -362,6 +365,14 @@ export function ClanBattlesAndPlayoffView({
 
   const deadlineMs = activeBattle ? getBattleTargetDeadlineMs(activeBattle) : 0;
   const remainingMs = deadlineMs > 0 ? Math.max(0, deadlineMs - nowMs) : 0;
+  const isEndingUnderTwoMin =
+    activeBattle?.status === 'active' &&
+    remainingMs > 0 &&
+    remainingMs < BATTLE_ENDING_WARNING_MS;
+  const isUnderTwentySec =
+    activeBattle?.status === 'active' &&
+    remainingMs > 0 &&
+    remainingMs < BATTLE_MIN_START_REMAINING_MS;
 
   const mySide: 'challenger' | 'defender' | null = activeBattle
     ? activeBattle.challengerClanId === myClan.id
@@ -636,7 +647,11 @@ export function ClanBattlesAndPlayoffView({
                       {activeBattle.challengerScore} : {activeBattle.defenderScore}
                     </div>
                     {(activeBattle.status === 'lineup' || activeBattle.status === 'active') && (
-                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4F3B27] mt-1">
+                      <div
+                        className={`inline-flex items-center gap-1.5 text-xs font-semibold mt-1 ${
+                          isEndingUnderTwoMin ? 'text-[#9E2A2B]' : 'text-[#4F3B27]'
+                        }`}
+                      >
                         <Timer className="w-3.5 h-3.5 text-[#9E2A2B]" />
                         <span>
                           {activeBattle.status === 'lineup' ? 'Biranje: ' : 'Preostalo: '}
@@ -707,6 +722,17 @@ export function ClanBattlesAndPlayoffView({
                     <Ban className="w-4 h-4 shrink-0" />
                     <span>
                       Bitka je otkazana jer postave nisu popunjene u roku od 2 sata (0 bodova).
+                    </span>
+                  </div>
+                )}
+
+                {isEndingUnderTwoMin && (
+                  <div className="p-3.5 rounded-xl bg-[#9E2A2B]/10 border border-[#9E2A2B]/50 flex items-start gap-2.5 text-xs font-semibold text-[#7F1D1D]">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-[#9E2A2B] mt-0.5" />
+                    <span>
+                      {isUnderTwentySec
+                        ? 'Bitka se završava za manje od 20 sekundi — pokretanje novih igara nije dozvoljeno.'
+                        : `Upozorenje: Do kraja bitke je ostalo manje od 2 minuta (${formatCountdown(remainingMs)}). Započni i predaj svoju tablu što pre!`}
                     </span>
                   </div>
                 )}
@@ -822,6 +848,17 @@ export function ClanBattlesAndPlayoffView({
                               </span>
                             </div>
                           </div>
+
+                          {canPlay && isEndingUnderTwoMin && (
+                            <div className="text-[11px] font-semibold text-[#9E2A2B] flex items-center gap-1 pt-0.5">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                {isUnderTwentySec
+                                  ? 'Bitka se završava za manje od 20 sekundi'
+                                  : 'Ostalo manje od 2 minuta do kraja bitke'}
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         <div className="shrink-0">
@@ -879,6 +916,14 @@ export function ClanBattlesAndPlayoffView({
                                   ? `Pobeda: ${board.challengerUsername}`
                                   : `Pobeda: ${board.defenderUsername}`}
                             </span>
+                          ) : canPlay && isUnderTwentySec ? (
+                            <button
+                              type="button"
+                              onClick={() => setBattleError('Bitka se završava za manje od 20 sekundi')}
+                              className="px-3.5 py-2 rounded-xl bg-[#EAD9BC] border border-[#9E2A2B]/40 text-[#9E2A2B] font-semibold text-xs flex items-center gap-1.5"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Manje od 20s
+                            </button>
                           ) : canPlay ? (
                             <button
                               type="button"

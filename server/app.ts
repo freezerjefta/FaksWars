@@ -115,9 +115,31 @@ function sendError(res: express.Response, err: unknown, fallback: string) {
   res.status(400).json({ error: msg || fallback });
 }
 
-function clampRemainingSec(expiresAt: number, graceMs: number, nowMs: number, fallbackSec: number): number {
-  const realEnd = expiresAt - graceMs;
+function computeEffectiveRoundDurationMs(
+  baseDurationMs: number,
+  battleEndsAtMs: number | undefined,
+  nowMs: number,
+): number {
+  if (battleEndsAtMs === undefined) {
+    return baseDurationMs;
+  }
+  const remainingBattleMs = Math.max(1000, battleEndsAtMs - nowMs);
+  const cappedWholeSecMs = Math.floor(remainingBattleMs / 1000) * 1000;
+  return Math.min(baseDurationMs, Math.max(1000, cappedWholeSecMs));
+}
+
+function clampRemainingSec(
+  session: Pick<GameSessionDoc, 'expiresAt' | 'battleEndsAt'>,
+  graceMs: number,
+  nowMs: number,
+  fallbackSec: number,
+): number {
+  const realEnd = session.expiresAt - graceMs;
   const rem = Math.ceil((realEnd - nowMs) / 1000);
+  if (typeof session.battleEndsAt === 'number') {
+    const battleRem = Math.floor((session.battleEndsAt - nowMs) / 1000);
+    return Math.max(1, Math.min(fallbackSec, rem, battleRem));
+  }
   return Math.max(1, Math.min(fallbackSec, rem));
 }
 
@@ -397,7 +419,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         options.store.getActiveContent(nowMs),
       ]);
       const seed = generateSlagalicaSeed(ctx.generatorSeed, content.extraWords);
-      const durationMs = 60_000;
+      const durationMs = computeEffectiveRoundDurationMs(60_000, ctx.battleEndsAtMs, nowMs);
       const sessionId = generateOpaqueSessionId('slag');
       const sessionDoc: GameSessionDoc = {
         sessionId,
@@ -439,7 +461,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         sessionId: active.sessionId,
         letters: active.letters,
         maxTileLength: active.maxTileLength,
-        durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 60),
+        durationSec: clampRemainingSec(active, ROUND_GRACE_MS, nowMs, 60),
       });
     } catch (err) {
       sendError(res, err, 'Greška pri pokretanju Slagalice.');
@@ -505,7 +527,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       const nowMs = now();
       const ctx = await resolveStartContext(req.body ?? {}, 'moj_broj', req.uid!, nowMs);
       const seed = generateMojBrojSeed(ctx.generatorSeed);
-      const durationMs = 60_000;
+      const durationMs = computeEffectiveRoundDurationMs(60_000, ctx.battleEndsAtMs, nowMs);
       const sessionId = generateOpaqueSessionId('mb');
       const sessionDoc: GameSessionDoc = {
         sessionId,
@@ -546,7 +568,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         sessionId: active.sessionId,
         target: active.target,
         numbers: active.numbers,
-        durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 60),
+        durationSec: clampRemainingSec(active, ROUND_GRACE_MS, nowMs, 60),
       });
     } catch (err) {
       sendError(res, err, 'Greška pri pokretanju igre Moj broj.');
@@ -612,7 +634,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         options.store.getActiveContent(nowMs),
       ]);
       const seed = generateSpojniceSeed(ctx.generatorSeed, content.spojniceSets);
-      const durationMs = 60_000;
+      const durationMs = computeEffectiveRoundDurationMs(60_000, ctx.battleEndsAtMs, nowMs);
       const sessionId = generateOpaqueSessionId('spoj');
       const sessionDoc: GameSessionDoc = {
         sessionId,
@@ -661,7 +683,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         category: active.category,
         leftItems: active.leftItems,
         rightItems: active.rightItems,
-        durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 60),
+        durationSec: clampRemainingSec(active, ROUND_GRACE_MS, nowMs, 60),
       });
     } catch (err) {
       sendError(res, err, 'Greška pri pokretanju Spojnica.');
@@ -791,7 +813,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     try {
       const nowMs = now();
       const ctx = await resolveStartContext(req.body ?? {}, 'skocko', req.uid!, nowMs);
-      const durationMs = 75_000;
+      const durationMs = computeEffectiveRoundDurationMs(75_000, ctx.battleEndsAtMs, nowMs);
       const sessionId = generateOpaqueSessionId('sk');
       const secret = createSkockoSecret(ctx.generatorSeed);
       const sessionDoc: GameSessionDoc = {
@@ -834,7 +856,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         sessionId: active.sessionId,
         symbols: [...SKOCKO_SYMBOLS],
         attemptsUsed: active.attemptsUsed ?? 0,
-        durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 75),
+        durationSec: clampRemainingSec(active, ROUND_GRACE_MS, nowMs, 75),
       });
     } catch (err) {
       sendError(res, err, 'Greška pri pokretanju Skočka.');
@@ -964,7 +986,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         options.store.getActiveContent(nowMs),
       ]);
       const seed = generateAsocijacijeSeed(ctx.generatorSeed, content.asocijacijeSets);
-      const durationMs = 90_000;
+      const durationMs = computeEffectiveRoundDurationMs(90_000, ctx.battleEndsAtMs, nowMs);
       const sessionId = generateOpaqueSessionId('asoc');
       const initialWrong: Record<AsocijacijeTarget, number> = {
         A: 0,
@@ -1018,7 +1040,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         columnKeys: ['A', 'B', 'V', 'G'],
         maxWrongAttempts: ASOCIJACIJE_MAX_WRONG,
         wrongGuesses: active.wrongGuesses ?? initialWrong,
-        durationSec: clampRemainingSec(active.expiresAt, ROUND_GRACE_MS, nowMs, 90),
+        durationSec: clampRemainingSec(active, ROUND_GRACE_MS, nowMs, 90),
       });
     } catch (err) {
       sendError(res, err, 'Greška pri pokretanju Asocijacija.');
