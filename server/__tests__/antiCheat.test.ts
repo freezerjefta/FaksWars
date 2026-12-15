@@ -1162,19 +1162,23 @@ describe('Anti-cheat HTTP API enforcement', () => {
       const slagalicaBoard = createdBoards.find((b) => b.gameType === 'slagalica')!;
       const mojBrojBoard = createdBoards.find((b) => b.gameType === 'moj_broj')!;
 
-      // Board A (Slagalica): Challenger submits first -> public board hides score/time!
+      const cSlagUserId = `c${slagalicaBoard.boardNumber}`;
+      const dSlagUserId = `d${slagalicaBoard.boardNumber}`;
+      const cMbUserId = `c${mojBrojBoard.boardNumber}`;
+
+      // Board A (Slagalica): Challenger submits first -> public board & XP/stats remain hidden/unawarded!
       const cSlagStart = await api('/api/game/slagalica/start', {
-        token: `token_c${slagalicaBoard.boardNumber}`,
+        token: `token_${cSlagUserId}`,
         body: { battleId, boardNumber: slagalicaBoard.boardNumber },
       });
       const cSlagSid = String(cSlagStart.data.sessionId);
       const bestWord = store.sessions.get(cSlagSid)!.bestWord!;
       await api('/api/game/slagalica/submit', {
-        token: `token_c${slagalicaBoard.boardNumber}`,
+        token: `token_${cSlagUserId}`,
         body: { sessionId: cSlagSid, word: bestWord },
       });
       const cSlagSettle = await api('/api/battle/submit-board', {
-        token: `token_c${slagalicaBoard.boardNumber}`,
+        token: `token_${cSlagUserId}`,
         body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: cSlagSid },
       });
       expect(cSlagSettle.status).toBe(200);
@@ -1187,18 +1191,23 @@ describe('Anti-cheat HTTP API enforcement', () => {
       const privSlag = store.privateScores.get(battleId)!.get(slagalicaBoard.boardNumber)!;
       expect(privSlag.challengerPoints).toBeGreaterThan(0);
 
-      // Defender submits Board A -> status becomes 'resolved' and BOTH scores/times are revealed!
+      // XP and gameStats MUST NOT be awarded while board is still unresolved!
+      expect(store.users.get(cSlagUserId)!.xp).toBe(0);
+      expect(store.users.get(cSlagUserId)!.gameStats.slagalica.played).toBe(0);
+      expect(store.users.get(cSlagUserId)!.gameStats.slagalica.bestScore).toBe(0);
+
+      // Defender submits Board A -> status becomes 'resolved', scores revealed, AND BOTH players receive XP/gameStats!
       const dSlagStart = await api('/api/game/slagalica/start', {
-        token: `token_d${slagalicaBoard.boardNumber}`,
+        token: `token_${dSlagUserId}`,
         body: { battleId, boardNumber: slagalicaBoard.boardNumber },
       });
       const dSlagSid = String(dSlagStart.data.sessionId);
       await api('/api/game/slagalica/submit', {
-        token: `token_d${slagalicaBoard.boardNumber}`,
+        token: `token_${dSlagUserId}`,
         body: { sessionId: dSlagSid, word: bestWord },
       });
       const dSlagSettle = await api('/api/battle/submit-board', {
-        token: `token_d${slagalicaBoard.boardNumber}`,
+        token: `token_${dSlagUserId}`,
         body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: dSlagSid },
       });
       expect(dSlagSettle.status).toBe(200);
@@ -1207,30 +1216,43 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(revealedBoard.challengerPoints).toBe(privSlag.challengerPoints);
       expect(revealedBoard.defenderPoints).toBeGreaterThan(0);
 
-      // Board B (Moj broj): only Challenger plays before finalize -> still hidden until finalize
+      expect(store.users.get(cSlagUserId)!.xp).toBe(25 + revealedBoard.challengerPoints);
+      expect(store.users.get(cSlagUserId)!.gameStats.slagalica.played).toBe(1);
+      expect(store.users.get(cSlagUserId)!.gameStats.slagalica.bestScore).toBe(
+        revealedBoard.challengerPoints,
+      );
+      expect(store.users.get(dSlagUserId)!.xp).toBe(25 + revealedBoard.defenderPoints);
+      expect(store.users.get(dSlagUserId)!.gameStats.slagalica.played).toBe(1);
+      expect(store.users.get(dSlagUserId)!.gameStats.slagalica.bestScore).toBe(
+        revealedBoard.defenderPoints,
+      );
+
+      // Board B (Moj broj): only Challenger plays before finalize -> still hidden & 0 XP until finalize
       const cMbStart = await api('/api/game/moj-broj/start', {
-        token: `token_c${mojBrojBoard.boardNumber}`,
+        token: `token_${cMbUserId}`,
         body: { battleId, boardNumber: mojBrojBoard.boardNumber },
       });
       const cMbSid = String(cMbStart.data.sessionId);
       const mbTarget = store.sessions.get(cMbSid)!.target!;
       const mbNums = store.sessions.get(cMbSid)!.numbers!;
       await api('/api/game/moj-broj/submit', {
-        token: `token_c${mojBrojBoard.boardNumber}`,
+        token: `token_${cMbUserId}`,
         body: { sessionId: cMbSid, expression: String(mbNums[0]) },
       });
       await api('/api/battle/submit-board', {
-        token: `token_c${mojBrojBoard.boardNumber}`,
+        token: `token_${cMbUserId}`,
         body: { battleId, boardNumber: mojBrojBoard.boardNumber, sessionId: cMbSid },
       });
       const hiddenMb = store.boards.get(battleId)!.get(mojBrojBoard.boardNumber)!;
       expect(hiddenMb.status).toBe('challenger_done');
       expect(hiddenMb.challengerPoints).toBe(0);
       expect(hiddenMb.challengerTimeMs).toBe(0);
+      expect(store.users.get(cMbUserId)!.xp).toBe(0);
+      expect(store.users.get(cMbUserId)!.gameStats.moj_broj.played).toBe(0);
       const privMb = store.privateScores.get(battleId)!.get(mojBrojBoard.boardNumber)!;
       expect(mbTarget).toBeGreaterThan(0);
 
-      // Finalize reveals single-sided Board B onto the public board doc
+      // Finalize reveals single-sided Board B onto the public board doc AND awards XP/gameStats once
       fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS;
       const fin = await api('/api/battle/finalize', {
         token: 'token_c1',
@@ -1241,6 +1263,21 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(finalizedMb.status).toBe('resolved');
       expect(finalizedMb.challengerPoints).toBe(privMb.challengerPoints);
       expect(finalizedMb.challengerTimeMs).toBe(privMb.challengerTimeMs);
+      expect(store.users.get(cMbUserId)!.xp).toBe(25 + privMb.challengerPoints);
+      expect(store.users.get(cMbUserId)!.gameStats.moj_broj.played).toBe(1);
+      expect(store.users.get(cMbUserId)!.gameStats.moj_broj.wins).toBe(1);
+      expect(store.users.get(cMbUserId)!.gameStats.moj_broj.bestScore).toBe(
+        privMb.challengerPoints,
+      );
+
+      // Second finalize is idempotent and does NOT double-award XP/stats
+      const finAgain = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(finAgain.data.finalized).toBe(false);
+      expect(store.users.get(cMbUserId)!.xp).toBe(25 + privMb.challengerPoints);
+      expect(store.users.get(cMbUserId)!.gameStats.moj_broj.played).toBe(1);
     });
 
     it('hides starter rival bot scores until challenger finishes the board', async () => {
@@ -1309,6 +1346,112 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(resolved.challengerPoints).toBe(priv.challengerPoints);
       expect(resolved.defenderPoints).toBe(priv.defenderPoints);
       expect(resolved.defenderTimeMs).toBe(priv.defenderTimeMs);
+
+      const botChallengerUid = `c${slagalicaBoard.boardNumber}`;
+      expect(store.users.get(botChallengerUid)!.xp).toBe(25 + priv.challengerPoints);
+      expect(store.users.get(botChallengerUid)!.gameStats.slagalica.played).toBe(1);
+    });
+
+    it('awards XP/gameStats to unresolved single-sided boards when battle completes early at 3:0', async () => {
+      seedTenMembers();
+      const battleId = 'b_early_3_0';
+      store.battles.set(battleId, {
+        id: battleId,
+        facultyId: 'ftn',
+        challengerClanId: 'ftn_siit_y2',
+        defenderClanId: 'ftn_ra_y2',
+        challengerClanName: 'SIIT Legija',
+        defenderClanName: 'RA Tim',
+        challengerSubtitle: 'SIIT',
+        defenderSubtitle: 'RA',
+        challengerYear: 2,
+        defenderYear: 2,
+        challengerCaptainId: 'c1',
+        defenderCaptainId: 'd1',
+        participantUids: ['c1', 'c2', 'c3', 'c4', 'c5', 'd1', 'd2', 'd3', 'd4', 'd5'],
+        challengerLineup: [],
+        defenderLineup: [],
+        status: 'active',
+        challengerScore: 2,
+        defenderScore: 0,
+        winnerClanId: '',
+        pointsAwarded: 0,
+        isPlayoff: false,
+        isRivalSimulation: false,
+        lineupExpiresAt: new Date(fakeNow).toISOString(),
+        startedAt: new Date(fakeNow).toISOString(),
+        endsAt: new Date(fakeNow + BATTLE_ACTIVE_DURATION_MS).toISOString(),
+        expiresAt: new Date(fakeNow + BATTLE_ACTIVE_DURATION_MS).toISOString(),
+      });
+      const bMap = new Map<number, BattleBoardDoc>();
+      const pMap = new Map<number, {
+        boardNumber: number;
+        challengerPoints: number;
+        challengerTimeMs: number;
+        defenderPoints: number;
+        defenderTimeMs: number;
+      }>();
+      const types = ['slagalica', 'moj_broj', 'spojnice', 'skocko', 'asocijacije'] as const;
+      for (let i = 1; i <= 5; i++) {
+        bMap.set(i, {
+          boardNumber: i,
+          gameType: types[i - 1],
+          gameSeed: { seedKey: `${battleId}_b${i}` },
+          challengerUserId: `c${i}`,
+          challengerUsername: `c${i}`,
+          defenderUserId: `d${i}`,
+          defenderUsername: `d${i}`,
+          challengerPoints: i <= 2 ? 20 : 0,
+          challengerTimeMs: i <= 2 ? 15000 : 0,
+          defenderPoints: i <= 2 ? 5 : 0,
+          defenderTimeMs: i <= 2 ? 25000 : 0,
+          winnerSide: i <= 2 ? 'challenger' : 'pending',
+          status: i <= 2 ? 'resolved' : i === 3 ? 'defender_done' : i === 4 ? 'challenger_done' : 'pending',
+        });
+        pMap.set(i, {
+          boardNumber: i,
+          challengerPoints: i === 4 ? 18 : 0,
+          challengerTimeMs: i === 4 ? 12000 : 0,
+          defenderPoints: i === 3 ? 2 : 0,
+          defenderTimeMs: i === 3 ? 40000 : 0,
+        });
+      }
+      store.boards.set(battleId, bMap);
+      store.privateScores.set(battleId, pMap);
+
+      // Before Board 3 finishes, c4 has not received XP yet (Board 4 is challenger_done)
+      expect(store.users.get('c4')!.xp).toBe(0);
+
+      // c3 plays Board 3 and wins -> battle reaches 3:0 and completes early, resolving Board 4 too!
+      const c3Start = await api('/api/game/spojnice/start', {
+        token: 'token_c3',
+        body: { battleId, boardNumber: 3 },
+      });
+      const sid = String(c3Start.data.sessionId);
+      const s = store.sessions.get(sid)!;
+      const setData = SPOJNICE_SETS.find((x) => x.id === s.setId)!;
+      for (const pair of setData.pairs) {
+        await api('/api/game/spojnice/step', {
+          token: 'token_c3',
+          body: { sessionId: sid, leftText: pair.left, rightText: pair.right },
+        });
+      }
+      await api('/api/game/spojnice/finish', {
+        token: 'token_c3',
+        body: { sessionId: sid },
+      });
+      const settle3 = await api('/api/battle/submit-board', {
+        token: 'token_c3',
+        body: { battleId, boardNumber: 3, sessionId: sid },
+      });
+      expect(settle3.status).toBe(200);
+      expect((settle3.data.battle as ClanBattleDoc).status).toBe('completed');
+
+      // Board 4 resolved early and c4 received XP & gameStats in the same settlement!
+      expect(store.boards.get(battleId)!.get(4)!.status).toBe('resolved');
+      expect(store.users.get('c4')!.xp).toBe(25 + 18);
+      expect(store.users.get('c4')!.gameStats.skocko.played).toBe(1);
+      expect(store.users.get('c4')!.gameStats.skocko.wins).toBe(1);
     });
   });
 
@@ -1524,6 +1667,13 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(rules).toContain('isValidAvatarConfig(data.avatarConfig)');
     expect(rules).toMatch(/function isValidUserPublic[\s\S]*isValidAvatarConfig\(data\.avatarConfig\)/);
     expect(rules).toMatch(/function isValidClanMember[\s\S]*isValidAvatarConfig\(data\.avatarConfig\)/);
+
+    // crestConfig validation on clans update
+    expect(rules).toMatch(/function isValidCrestConfig[\s\S]*crest\.shield in \[/);
+    expect(rules).toContain("crest.primaryColor.matches('^#[0-9A-Fa-f]{6}$')");
+    expect(rules).toContain("crest.secondaryColor.matches('^#[0-9A-Fa-f]{6}$')");
+    expect(rules).toContain("crest.borderColor.matches('^#[0-9A-Fa-f]{6}$')");
+    expect(rules).toMatch(/function isValidClan[\s\S]*isValidCrestConfig\(data\.crestConfig\)/);
   });
 
   it('throws 503 in production when game_content has no active sets instead of using TEST_FIXTURES', async () => {

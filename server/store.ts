@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
-import { FieldValue, type Firestore } from 'firebase-admin/firestore';
+import {
+  FieldValue,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type Firestore,
+  type Transaction,
+} from 'firebase-admin/firestore';
 import {
   BATTLE_ACTIVE_DURATION_MS,
   BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
-  DEFAULT_GAME_STATS,
   formatClanSubtitle,
   getBelgradeDateString,
   MAX_BOARDS_PER_PLAYER,
@@ -26,8 +31,11 @@ import type {
   UserProfilePublic,
 } from '../shared/types.ts';
 import {
+  type BoardPlayerAward,
   buildLineupsFromBoards,
+  collectResolvedBoardAwards,
   computeBattleFinalSummary,
+  computeNextUserProgress,
   getBattleEndsAtMs,
   getBattleLineupExpiresAtMs,
   type PrivateBoardScoreDoc,
@@ -123,45 +131,93 @@ function readTimestampMs(raw: unknown): number {
   return 0;
 }
 
-function computeNextUserProgress(
-  profile: UserProfilePublic,
-  patch: {
-    addXp: number;
-    gameType: MiniGameType;
-    score: number;
-    won?: boolean;
-  },
-  nowMs: number,
-) {
-  const today = getBelgradeDateString(nowMs);
-  const newXp = Math.max(0, (profile.xp ?? 0) + patch.addXp);
-  const newLevel = Math.max(1, Math.floor(newXp / 150) + 1);
+interface AwardTargetSnaps {
+  uid: string;
+  uRef: DocumentReference;
+  uSnap: DocumentSnapshot;
+  mRef: DocumentReference;
+  mSnap: DocumentSnapshot;
+}
 
-  const nextStats = { ...(profile.gameStats ?? DEFAULT_GAME_STATS) };
-  const prev = nextStats[patch.gameType] ?? { wins: 0, losses: 0, bestScore: 0, played: 0 };
-  nextStats[patch.gameType] = {
-    played: prev.played + 1,
-    wins: prev.wins + (patch.won ? 1 : 0),
-    losses: prev.losses + (patch.won === false ? 1 : 0),
-    bestScore: Math.max(prev.bestScore, patch.score),
-  };
+async function readAwardTargets(
+  db: Firestore,
+  tx: Transaction,
+  awards: BoardPlayerAward[],
+  preloadedCaller?: AwardTargetSnaps,
+): Promise<Map<string, AwardTargetSnaps>> {
+  const byUid = new Map<string, AwardTargetSnaps>();
+  if (awards.length === 0) return byUid;
 
-  const nextAchievements = [...(profile.achievements ?? [])];
-  if (
-    newLevel >= 3 &&
-    !nextAchievements.includes('Veteran Kampusa') &&
-    nextAchievements.length < 40
-  ) {
-    nextAchievements.push('Veteran Kampusa');
+  const pending: Array<{ uid: string; clanId: string }> = [];
+  const seen = new Set<string>();
+  for (const a of awards) {
+    if (seen.has(a.uid)) continue;
+    seen.add(a.uid);
+    if (preloadedCaller && a.uid === preloadedCaller.uid) {
+      byUid.set(a.uid, preloadedCaller);
+    } else {
+      pending.push({ uid: a.uid, clanId: a.clanId });
+    }
   }
 
-  return {
-    level: newLevel,
-    xp: newXp,
-    lastActiveDate: today,
-    gameStats: nextStats,
-    achievements: nextAchievements,
-  };
+  if (pending.length > 0) {
+    const fetched = await Promise.all(
+      pending.map(async ({ uid, clanId }) => {
+        const uRef = db.collection('users_public').doc(uid);
+        const mRef = db.collection('clans').doc(clanId).collection('members').doc(uid);
+        const [uSnap, mSnap] = await Promise.all([tx.get(uRef), tx.get(mRef)]);
+        return { uid, uRef, uSnap, mRef, mSnap };
+      }),
+    );
+    for (const entry of fetched) {
+      byUid.set(entry.uid, entry);
+    }
+  }
+
+  return byUid;
+}
+
+function writePlayerAwards(
+  tx: Transaction,
+  awards: BoardPlayerAward[],
+  targets: Map<string, AwardTargetSnaps>,
+  nowMs: number,
+) {
+  if (awards.length === 0) return;
+  const grouped = new Map<string, BoardPlayerAward[]>();
+  for (const a of awards) {
+    const list = grouped.get(a.uid) ?? [];
+    list.push(a);
+    grouped.set(a.uid, list);
+  }
+  for (const [uid, userAwards] of grouped.entries()) {
+    const target = targets.get(uid);
+    if (!target || !target.uSnap.exists) continue;
+    let currentProfile = target.uSnap.data() as UserProfilePublic;
+    let latestProg: ReturnType<typeof computeNextUserProgress> | null = null;
+    for (const a of userAwards) {
+      latestProg = computeNextUserProgress(
+        currentProfile,
+        {
+          addXp: 25 + a.points,
+          gameType: a.gameType,
+          score: a.points,
+          won: a.won,
+        },
+        nowMs,
+      );
+      currentProfile = { ...currentProfile, ...latestProg };
+    }
+    if (latestProg) {
+      tx.update(target.uRef, {
+        ...latestProg,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      if (target.mSnap.exists) {
+        tx.update(target.mRef, { level: latestProg.level });
+      }
+    }
+  }
 }
 
 export interface ServerStore {
@@ -977,6 +1033,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const resolvedBoards = boards.map((b) =>
           resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
         );
+        const finalizedAwards = collectResolvedBoardAwards(battle, boards, resolvedBoards);
+        const awardTargets = await readAwardTargets(db, tx, finalizedAwards);
 
         const cClan = cClanSnap.exists ? (cClanSnap.data() as ClanDoc) : null;
         const dClan = dClanSnap.exists ? (dClanSnap.data() as ClanDoc) : null;
@@ -1053,6 +1111,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             tx.update(facultyRef, { totalPoints: nextFacPoints });
           }
         }
+
+        writePlayerAwards(tx, finalizedAwards, awardTargets, nowMs);
 
         return {
           battle: {
@@ -1399,6 +1459,14 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             const resolvedBoards = existingBoards.map((b) =>
               resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
             );
+            const expiredAwards = collectResolvedBoardAwards(battle, existingBoards, resolvedBoards);
+            const expiredAwardTargets = await readAwardTargets(db, tx, expiredAwards, {
+              uid: callerUid,
+              uRef: userRef,
+              uSnap: userSnap,
+              mRef: memberRef,
+              mSnap: memberSnap,
+            });
             const summary = computeBattleFinalSummary(
               battle,
               resolvedBoards,
@@ -1471,6 +1539,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
                 tx.update(facultyRef, { totalPoints: nextFacPoints });
               }
             }
+
+            writePlayerAwards(tx, expiredAwards, expiredAwardTargets, nowMs);
           }
 
           return { expiredError: 'Vreme za ovu bitku (30 minuta) je isteklo.' };
@@ -1557,11 +1627,6 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         };
         privateScoreMap.set(boardNumber, nextPrivateScore);
 
-        tx.set(privateScoreRefs[targetIdx], {
-          ...nextPrivateScore,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
         const publicChallengerPts = bothDone ? realChallengerPts : 0;
         const publicChallengerTime = bothDone ? realChallengerTime : 0;
         const publicDefenderPts = bothDone ? realDefenderPts : 0;
@@ -1592,10 +1657,68 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           mergedBoards.length === 5 && mergedBoards.every((b) => b.status === 'resolved');
         const shouldCompleteNow = (cScore >= 3 || dScore >= 3 || allBoardsPlayed) && !battle.finalizedAt;
 
+        const resolvedBoards = shouldCompleteNow
+          ? mergedBoards.map((b) =>
+              resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
+            )
+          : null;
+
+        const wonBoard =
+          nextBoardStatus === 'resolved' && winnerSide !== 'draw'
+            ? winnerSide === side
+            : undefined;
+
+        const boardAwards: BoardPlayerAward[] = [];
+        if (bothDone) {
+          boardAwards.push({
+            uid: callerUid,
+            clanId: user.clanId,
+            gameType: targetBoard.gameType,
+            points,
+            won: wonBoard,
+          });
+          const otherSide = side === 'challenger' ? 'defender' : 'challenger';
+          const otherUid =
+            otherSide === 'challenger'
+              ? targetBoard.challengerUserId
+              : targetBoard.defenderUserId;
+          const otherClanId =
+            otherSide === 'challenger' ? battle.challengerClanId : battle.defenderClanId;
+          const otherPts = otherSide === 'challenger' ? realChallengerPts : realDefenderPts;
+          if (otherUid && !otherUid.startsWith('bot_') && otherUid !== callerUid) {
+            boardAwards.push({
+              uid: otherUid,
+              clanId: otherClanId,
+              gameType: targetBoard.gameType,
+              points: otherPts,
+              won: winnerSide !== 'draw' ? winnerSide === otherSide : undefined,
+            });
+          }
+        }
+        if (resolvedBoards) {
+          boardAwards.push(
+            ...collectResolvedBoardAwards(battle, existingBoards, resolvedBoards, boardNumber),
+          );
+        }
+
+        // Read all affected player profiles BEFORE any transaction writes
+        const awardTargets = await readAwardTargets(db, tx, boardAwards, {
+          uid: callerUid,
+          uRef: userRef,
+          uSnap: userSnap,
+          mRef: memberRef,
+          mSnap: memberSnap,
+        });
+
         let battleStatus: ClanBattleDoc['status'] = battle.status;
         let winnerClanId = battle.winnerClanId;
         let pointsAwarded = battle.pointsAwarded;
         let finalizedAt = battle.finalizedAt;
+
+        tx.set(privateScoreRefs[targetIdx], {
+          ...nextPrivateScore,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
 
         tx.update(boardRefs[targetIdx], {
           challengerPoints: publicChallengerPts,
@@ -1607,10 +1730,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        if (shouldCompleteNow) {
-          const resolvedBoards = mergedBoards.map((b) =>
-            resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
-          );
+        if (shouldCompleteNow && resolvedBoards) {
           for (let i = 0; i < boardSnaps.length; i++) {
             const bNum = i + 1;
             if (bNum === boardNumber || !boardSnaps[i]?.exists) continue;
@@ -1697,30 +1817,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           });
         }
 
-        // Award personal XP & game stats on server
-        const wonBoard =
-          nextBoardStatus === 'resolved' && winnerSide !== 'draw'
-            ? winnerSide === side
-            : undefined;
-        const nextProg = computeNextUserProgress(
-          user,
-          {
-            addXp: 25 + points,
-            gameType: targetBoard.gameType,
-            score: points,
-            won: wonBoard,
-          },
-          nowMs,
-        );
-
         tx.update(sessionRef, { battleSettled: true });
-        tx.update(userRef, {
-          ...nextProg,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        if (memberSnap.exists) {
-          tx.update(memberRef, { level: nextProg.level });
-        }
+        writePlayerAwards(tx, boardAwards, awardTargets, nowMs);
 
         return {
           battle: {

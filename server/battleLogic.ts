@@ -1,9 +1,15 @@
-import { calculateBattlePoints } from '../shared/noviSadData.ts';
+import {
+  calculateBattlePoints,
+  DEFAULT_GAME_STATS,
+  getBelgradeDateString,
+} from '../shared/noviSadData.ts';
 import type {
   BattleBoardDoc,
   BattleLineupSlot,
   ClanBattleDoc,
+  MiniGameType,
   StudyYear,
+  UserProfilePublic,
 } from '../shared/types.ts';
 
 export function getBattleLineupExpiresAtMs(battle: ClanBattleDoc): number {
@@ -208,5 +214,98 @@ export function computeBattleFinalSummary(
     status: 'completed',
     winnerClanId: challengerWon ? battle.challengerClanId : battle.defenderClanId,
     pointsAwarded: calculateBattlePoints(winnerYear, loserYear),
+  };
+}
+
+export interface BoardPlayerAward {
+  uid: string;
+  clanId: string;
+  gameType: MiniGameType;
+  points: number;
+  won?: boolean;
+}
+
+export function collectResolvedBoardAwards(
+  battle: Pick<ClanBattleDoc, 'challengerClanId' | 'defenderClanId'>,
+  prevBoards: BattleBoardDoc[],
+  resolvedBoards: BattleBoardDoc[],
+  skipBoardNumber?: number,
+): BoardPlayerAward[] {
+  const awards: BoardPlayerAward[] = [];
+  for (const prev of prevBoards) {
+    if (skipBoardNumber !== undefined && prev.boardNumber === skipBoardNumber) continue;
+    if (prev.status === 'resolved') continue;
+    const next = resolvedBoards.find((rb) => rb.boardNumber === prev.boardNumber);
+    if (!next || next.status !== 'resolved') continue;
+
+    if (
+      prev.status === 'challenger_done' &&
+      prev.challengerUserId &&
+      !prev.challengerUserId.startsWith('bot_')
+    ) {
+      awards.push({
+        uid: prev.challengerUserId,
+        clanId: battle.challengerClanId,
+        gameType: prev.gameType,
+        points: next.challengerPoints,
+        won: next.winnerSide !== 'draw' ? next.winnerSide === 'challenger' : undefined,
+      });
+    }
+
+    if (
+      prev.status === 'defender_done' &&
+      prev.defenderUserId &&
+      !prev.defenderUserId.startsWith('bot_')
+    ) {
+      awards.push({
+        uid: prev.defenderUserId,
+        clanId: battle.defenderClanId,
+        gameType: prev.gameType,
+        points: next.defenderPoints,
+        won: next.winnerSide !== 'draw' ? next.winnerSide === 'defender' : undefined,
+      });
+    }
+  }
+  return awards;
+}
+
+export function computeNextUserProgress(
+  profile: UserProfilePublic,
+  patch: {
+    addXp: number;
+    gameType: MiniGameType;
+    score: number;
+    won?: boolean;
+  },
+  nowMs: number,
+) {
+  const today = getBelgradeDateString(nowMs);
+  const newXp = Math.max(0, (profile.xp ?? 0) + patch.addXp);
+  const newLevel = Math.max(1, Math.floor(newXp / 150) + 1);
+
+  const nextStats = { ...(profile.gameStats ?? DEFAULT_GAME_STATS) };
+  const prev = nextStats[patch.gameType] ?? { wins: 0, losses: 0, bestScore: 0, played: 0 };
+  nextStats[patch.gameType] = {
+    played: prev.played + 1,
+    wins: prev.wins + (patch.won ? 1 : 0),
+    losses: prev.losses + (patch.won === false ? 1 : 0),
+    bestScore: Math.max(prev.bestScore, patch.score),
+  };
+
+  const nextAchievements = [...(profile.achievements ?? [])];
+  if (
+    newLevel >= 3 &&
+    !nextAchievements.includes('Veteran Kampusa') &&
+    nextAchievements.length < 40
+  ) {
+    nextAchievements.push('Veteran Kampusa');
+  }
+
+  return {
+    level: newLevel,
+    xp: newXp,
+    lastActiveDate: today,
+    gameStats: nextStats,
+    achievements: nextAchievements,
   };
 }

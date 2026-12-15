@@ -255,6 +255,25 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Clans (Created & memberCount mutated by server /api/clan/join only; captain edits identity)
     // -------------------------------------------------------------------------
+    function isValidCrestConfig(crest) {
+      return crest is map
+        && crest.keys().hasAll([
+          'shield', 'primaryColor', 'secondaryColor', 'borderColor',
+          'pattern', 'finish', 'emblem'
+        ])
+        && crest.keys().hasOnly([
+          'shield', 'primaryColor', 'secondaryColor', 'borderColor',
+          'pattern', 'finish', 'emblem'
+        ])
+        && crest.shield in ['classic', 'hexagon', 'round', 'cyber']
+        && crest.pattern in ['solid', 'vertical', 'diagonal', 'checker', 'chevron', 'cross', 'lightning', 'rings', 'halves']
+        && crest.finish in ['matte', 'metallic', 'carbon', 'marble', 'gradient', 'brushed']
+        && crest.emblem in ['code', 'atom', 'book', 'crown', 'wolf', 'owl', 'compass', 'bolt', 'swords', 'shield_star', 'flask', 'flame']
+        && crest.primaryColor is string && crest.primaryColor.matches('^#[0-9A-Fa-f]{6}$')
+        && crest.secondaryColor is string && crest.secondaryColor.matches('^#[0-9A-Fa-f]{6}$')
+        && crest.borderColor is string && crest.borderColor.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
     function isValidClan(data, clanId) {
       return data.keys().hasAll([
           'id', 'facultyId', 'departmentId', 'departmentName', 'studyYear',
@@ -274,7 +293,7 @@ service cloud.firestore {
         && data.studyYear is int && data.studyYear >= 1 && data.studyYear <= 5
         && data.id == (data.departmentId + '_y' + string(data.studyYear))
         && isValidShortText(data.name, 3, 48)
-        && data.crestConfig is map
+        && isValidCrestConfig(data.crestConfig)
         && data.points is int && data.points >= 0 && data.points <= 10000000
         && data.wins is int && data.wins >= 0 && data.wins <= 100000
         && data.losses is int && data.losses >= 0 && data.losses <= 100000

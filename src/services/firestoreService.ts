@@ -25,6 +25,7 @@ import {
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
   sanitizeAvatarConfig,
+  sanitizeCrestConfig,
 } from '../../shared/noviSadData';
 import type {
   AvatarConfig,
@@ -203,10 +204,11 @@ export async function updateClanIdentity(
   name: string,
   crestConfig: CrestConfig,
 ): Promise<void> {
+  const safeCrest = sanitizeCrestConfig(crestConfig);
   try {
     await updateDoc(doc(db, 'clans', clanId), {
       name: name.trim().slice(0, 48),
-      crestConfig,
+      crestConfig: safeCrest,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

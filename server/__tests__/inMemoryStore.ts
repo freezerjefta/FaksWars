@@ -26,8 +26,11 @@ import type {
   UserProfilePublic,
 } from '../../shared/types.ts';
 import {
+  type BoardPlayerAward,
   buildLineupsFromBoards,
+  collectResolvedBoardAwards,
   computeBattleFinalSummary,
+  computeNextUserProgress,
   getBattleEndsAtMs,
   getBattleLineupExpiresAtMs,
   type PrivateBoardScoreDoc,
@@ -93,6 +96,24 @@ export class InMemoryServerStore implements ServerStore {
     this.playoff = null;
     this.cacheInvalidations = 0;
     this.seedDefaultFixtures();
+  }
+
+  private applyPlayerAwards(awards: BoardPlayerAward[], nowMs: number) {
+    for (const a of awards) {
+      const u = this.users.get(a.uid);
+      if (!u) continue;
+      const nextProg = computeNextUserProgress(
+        u,
+        {
+          addXp: 25 + a.points,
+          gameType: a.gameType,
+          score: a.points,
+          won: a.won,
+        },
+        nowMs,
+      );
+      Object.assign(u, nextProg);
+    }
   }
 
   async getActiveContent(nowMs: number) {
@@ -563,6 +584,7 @@ export class InMemoryServerStore implements ServerStore {
     const resolvedBoards = boardsList.map((b) =>
       resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap?.get(b.boardNumber)),
     );
+    const finalizedAwards = collectResolvedBoardAwards(battle, boardsList, resolvedBoards);
     if (boardMap) {
       for (const rb of resolvedBoards) {
         boardMap.set(rb.boardNumber, rb);
@@ -608,6 +630,8 @@ export class InMemoryServerStore implements ServerStore {
         fac.totalPoints = Math.max(0, fac.totalPoints + summary.pointsAwarded - actualLoss);
       }
     }
+
+    this.applyPlayerAwards(finalizedAwards, nowMs);
 
     return {
       battle: structuredClone(battle),
@@ -895,11 +919,43 @@ export class InMemoryServerStore implements ServerStore {
     battle.challengerScore = cScore;
     battle.defenderScore = dScore;
 
+    const wonBoard =
+      bothDone && board.winnerSide !== 'draw' ? board.winnerSide === side : undefined;
+    const boardAwards: BoardPlayerAward[] = [];
+    if (bothDone) {
+      boardAwards.push({
+        uid: callerUid,
+        clanId: user.clanId,
+        gameType: board.gameType,
+        points: session.finalPoints,
+        won: wonBoard,
+      });
+      const otherSide = side === 'challenger' ? 'defender' : 'challenger';
+      const otherUid =
+        otherSide === 'challenger' ? board.challengerUserId : board.defenderUserId;
+      const otherClanId =
+        otherSide === 'challenger' ? battle.challengerClanId : battle.defenderClanId;
+      const otherPts = otherSide === 'challenger' ? realChallengerPts : realDefenderPts;
+      if (otherUid && !otherUid.startsWith('bot_') && otherUid !== callerUid) {
+        boardAwards.push({
+          uid: otherUid,
+          clanId: otherClanId,
+          gameType: board.gameType,
+          points: otherPts,
+          won: board.winnerSide !== 'draw' ? board.winnerSide === otherSide : undefined,
+        });
+      }
+    }
+
     const allBoardsPlayed =
       allBoards.length === 5 && allBoards.every((b) => b.status === 'resolved');
     if ((cScore >= 3 || dScore >= 3 || allBoardsPlayed) && !battle.finalizedAt) {
+      const prevBoardsSnapshot = allBoards.map((b) => ({ ...b }));
       const resolvedBoards = allBoards.map((b) =>
         resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
+      );
+      boardAwards.push(
+        ...collectResolvedBoardAwards(battle, prevBoardsSnapshot, resolvedBoards, boardNumber),
       );
       for (const rb of resolvedBoards) {
         boardMap.set(rb.boardNumber, rb);
@@ -946,13 +1002,12 @@ export class InMemoryServerStore implements ServerStore {
     }
 
     session.battleSettled = true;
-    user.xp += 25 + session.finalPoints;
+    this.applyPlayerAwards(boardAwards, nowMs);
 
     return {
       battle: structuredClone(battle),
       board: structuredClone(board),
-      wonBoard:
-        bothDone && board.winnerSide !== 'draw' ? board.winnerSide === side : undefined,
+      wonBoard,
       points: session.finalPoints,
       timeMs: session.finalTimeMs,
     };
