@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   BATTLE_ACTIVE_DURATION_MS,
+  BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
   DEFAULT_CREST_CONFIG,
@@ -538,7 +539,7 @@ export class InMemoryServerStore implements ServerStore {
 
     const allBoardsPlayed =
       boardsList.length === 5 && boardsList.every((b) => b.status === 'resolved');
-    if (!allBoardsPlayed && nowMs < getBattleEndsAtMs(battle)) {
+    if (!allBoardsPlayed && nowMs < getBattleEndsAtMs(battle) + BATTLE_END_GRACE_MS) {
       return { battle: structuredClone(battle), boards: structuredClone(boardsList), finalized: false };
     }
 
@@ -624,7 +625,9 @@ export class InMemoryServerStore implements ServerStore {
     }
 
     if (battle.status === 'active' && nowMs >= getBattleEndsAtMs(battle)) {
-      await this.finalizeBattle(battleId, nowMs);
+      if (nowMs >= getBattleEndsAtMs(battle) + BATTLE_END_GRACE_MS) {
+        await this.finalizeBattle(battleId, nowMs);
+      }
       throw new HttpError(400, 'Vreme za ovu bitku (30 minuta) je isteklo.');
     }
 
@@ -700,7 +703,9 @@ export class InMemoryServerStore implements ServerStore {
     if (
       opts.checkExpiry &&
       (nowMs > session.expiresAt ||
-        (typeof session.battleEndsAt === 'number' && nowMs >= session.battleEndsAt))
+        (typeof session.battleEndsAt === 'number' &&
+          (session.startedAt >= session.battleEndsAt ||
+            nowMs >= session.battleEndsAt + BATTLE_END_GRACE_MS)))
     ) {
       throw new HttpError(400, 'Vreme za ovu rundu ili bitku je isteklo.');
     }
@@ -785,8 +790,11 @@ export class InMemoryServerStore implements ServerStore {
       }
       throw new HttpError(400, 'Bitka još nije aktivirana.');
     }
-    if (nowMs >= getBattleEndsAtMs(battle)) {
-      await this.finalizeBattle(battleId, nowMs);
+    const battleEndsAtMs = getBattleEndsAtMs(battle);
+    if (session.startedAt >= battleEndsAtMs || nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS) {
+      if (nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS) {
+        await this.finalizeBattle(battleId, nowMs);
+      }
       throw new HttpError(400, 'Vreme za ovu bitku (30 minuta) je isteklo.');
     }
     if (board.status === 'resolved') throw new HttpError(409, 'Ova tabla je već rešena.');

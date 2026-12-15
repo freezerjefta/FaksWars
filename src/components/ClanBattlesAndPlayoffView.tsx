@@ -14,6 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  BATTLE_END_GRACE_MS,
   BATTLE_ENDING_WARNING_MS,
   BATTLE_MIN_START_REMAINING_MS,
   calculateBattlePoints,
@@ -265,12 +266,14 @@ export function ClanBattlesAndPlayoffView({
     };
   }, [selectedBattleId, battlePhase]);
 
-  // Auto-finalize on client when timer reaches 0 (server verifies & executes idempotently)
+  // Auto-finalize on client when timer + 5s battle-end grace reaches 0
   useEffect(() => {
     if (!activeBattle) return;
     if (activeBattle.status !== 'lineup' && activeBattle.status !== 'active') return;
     const deadlineMs = getBattleTargetDeadlineMs(activeBattle);
-    if (!deadlineMs || nowMs < deadlineMs) return;
+    const finalizeAtMs =
+      activeBattle.status === 'active' ? deadlineMs + BATTLE_END_GRACE_MS : deadlineMs;
+    if (!deadlineMs || nowMs < finalizeAtMs) return;
 
     const reqKey = `${activeBattle.id}:${activeBattle.status}`;
     if (finalizeRequestedKeyRef.current === reqKey) return;

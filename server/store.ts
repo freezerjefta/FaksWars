@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { FieldValue, type Firestore } from 'firebase-admin/firestore';
 import {
   BATTLE_ACTIVE_DURATION_MS,
+  BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
   DEFAULT_CREST_CONFIG,
@@ -931,7 +932,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const allBoardsPlayed =
           boards.length === 5 && boards.every((b) => b.status === 'resolved');
         const endsAtMs = getBattleEndsAtMs(battle);
-        if (!allBoardsPlayed && nowMs < endsAtMs) {
+        if (!allBoardsPlayed && nowMs < endsAtMs + BATTLE_END_GRACE_MS) {
           return { battle, boards, finalized: false };
         }
 
@@ -1079,7 +1080,9 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       }
 
       if (battle.status === 'active' && nowMs >= getBattleEndsAtMs(battle)) {
-        await this.finalizeBattle(battleId, nowMs);
+        if (nowMs >= getBattleEndsAtMs(battle) + BATTLE_END_GRACE_MS) {
+          await this.finalizeBattle(battleId, nowMs);
+        }
         throw new HttpError(400, 'Vreme za ovu bitku (30 minuta) je isteklo.');
       }
 
@@ -1171,7 +1174,9 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         if (
           opts.checkExpiry &&
           (nowMs > session.expiresAt ||
-            (typeof session.battleEndsAt === 'number' && nowMs >= session.battleEndsAt))
+            (typeof session.battleEndsAt === 'number' &&
+              (session.startedAt >= session.battleEndsAt ||
+                nowMs >= session.battleEndsAt + BATTLE_END_GRACE_MS)))
         ) {
           throw new HttpError(400, 'Vreme za ovu rundu ili bitku je isteklo.');
         }
@@ -1344,8 +1349,12 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const cClan = cClanSnap.exists ? (cClanSnap.data() as ClanDoc) : null;
         const dClan = dClanSnap.exists ? (dClanSnap.data() as ClanDoc) : null;
 
-        if (nowMs >= getBattleEndsAtMs(battle)) {
-          if (!battle.finalizedAt) {
+        const battleEndsAtMs = getBattleEndsAtMs(battle);
+        if (
+          session.startedAt >= battleEndsAtMs ||
+          nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS
+        ) {
+          if (nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS && !battle.finalizedAt) {
             const resolvedBoards = existingBoards.map((b) =>
               resolveBoardOutcome(b, battle.isRivalSimulation),
             );

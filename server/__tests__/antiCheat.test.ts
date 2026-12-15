@@ -10,6 +10,7 @@ import type {
 } from '../../shared/types.ts';
 import {
   BATTLE_ACTIVE_DURATION_MS,
+  BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_CREST_CONFIG,
@@ -876,10 +877,10 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(startB2.data.durationSec).toBe(25);
       const s2 = String(startB2.data.sessionId);
 
-      // Advance 26 seconds past endsAt (now >= endsAt)
-      fakeNow += 26_000;
+      // Advance 31 seconds -> endsAt + 6s (past endsAt + 5s grace)
+      fakeNow += 31_000;
 
-      // Submitting in-progress session after 30m expires is rejected
+      // Submitting in-progress session after endsAt + 5s grace is rejected
       const lateSubmit = await api('/api/game/moj-broj/submit', {
         token: mojBrojToken,
         body: { sessionId: s2, expression: '100' },
@@ -944,7 +945,7 @@ describe('Anti-cheat HTTP API enforcement', () => {
         });
       }
 
-      fakeNow += BATTLE_ACTIVE_DURATION_MS + 1_000;
+      fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS;
       const fin = await api('/api/battle/finalize', {
         token: 'token_c1',
         body: { battleId },
@@ -1041,6 +1042,99 @@ describe('Anti-cheat HTTP API enforcement', () => {
       });
       expect(blockedStart.status).toBe(400);
       expect(blockedStart.data.error).toBe('Bitka se završava za manje od 20 sekundi');
+    });
+
+    it('accepts game submit and submit-board within battleEndsAt + 5s grace and finalizes only at >= endsAt + 5s', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const createdBattle = created.data.battle as ClanBattleDoc;
+      const createdBoards = created.data.boards as BattleBoardDoc[];
+      const battleId = createdBattle.id;
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      const slagalicaBoard = createdBoards.find((b) => b.gameType === 'slagalica')!;
+      const mojBrojBoard = createdBoards.find((b) => b.gameType === 'moj_broj')!;
+      const slagalicaToken = `token_c${slagalicaBoard.boardNumber}`;
+      const mojBrojToken = `token_c${mojBrojBoard.boardNumber}`;
+
+      // Start both rounds 25 seconds before battleEndsAt (durationSec = 25)
+      fakeNow += BATTLE_ACTIVE_DURATION_MS - 25_000;
+
+      const s1Start = await api('/api/game/slagalica/start', {
+        token: slagalicaToken,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      expect(s1Start.status).toBe(200);
+      const s1 = String(s1Start.data.sessionId);
+      const s1BestWord = store.sessions.get(s1)!.bestWord!;
+
+      const s2Start = await api('/api/game/moj-broj/start', {
+        token: mojBrojToken,
+        body: { battleId, boardNumber: mojBrojBoard.boardNumber },
+      });
+      expect(s2Start.status).toBe(200);
+      const s2 = String(s2Start.data.sessionId);
+
+      // Advance to endsAt + 3s (inside 5s battle-end grace window)
+      fakeNow += 28_000;
+
+      // finalize before endsAt + 5s must NOT close the battle when boards remain unplayed
+      const graceFinalize = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(graceFinalize.status).toBe(200);
+      expect(graceFinalize.data.finalized).toBe(false);
+      expect((graceFinalize.data.battle as ClanBattleDoc).status).toBe('active');
+
+      // Game submit and /api/battle/submit-board for session started before battle end succeed at endsAt + 3s
+      const graceSubmit = await api('/api/game/slagalica/submit', {
+        token: slagalicaToken,
+        body: { sessionId: s1, word: s1BestWord },
+      });
+      expect(graceSubmit.status).toBe(200);
+
+      const graceSettle = await api('/api/battle/submit-board', {
+        token: slagalicaToken,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: s1 },
+      });
+      expect(graceSettle.status).toBe(200);
+      expect((graceSettle.data.board as BattleBoardDoc).status).toBe('challenger_done');
+
+      // Advance 2 more seconds to exact endsAt + 5s (now >= endsAt + 5s)
+      fakeNow += 2_000;
+
+      // In-progress session can no longer submit at now >= endsAt + 5s
+      const postGraceSubmit = await api('/api/game/moj-broj/submit', {
+        token: mojBrojToken,
+        body: { sessionId: s2, expression: '100' },
+      });
+      expect(postGraceSubmit.status).toBe(400);
+
+      // finalize at now >= endsAt + 5s closes the battle and settles unplayed slots
+      const finalRes = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(finalRes.status).toBe(200);
+      expect(finalRes.data.finalized).toBe(true);
+      const finalBattle = finalRes.data.battle as ClanBattleDoc;
+      expect(finalBattle.status).toBe('completed');
+      expect(finalBattle.challengerScore).toBe(1);
+      expect(finalBattle.defenderScore).toBe(0);
     });
   });
 
