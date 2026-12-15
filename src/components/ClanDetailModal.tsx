@@ -1,5 +1,16 @@
-import { useEffect, useState } from 'react';
-import { Crown, Shield, Swords, Trophy, Users, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  ChevronRight,
+  Crown,
+  Shield,
+  Swords,
+  Trophy,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import {
   formatClanSubtitle,
   NOVI_SAD_FACULTIES,
@@ -8,13 +19,22 @@ import type {
   ClanBattleDoc,
   ClanDoc,
   ClanMemberDoc,
+  FriendshipDoc,
   UserProfilePublic,
 } from '../../shared/types';
 import {
+  acceptFriendRequest,
   fetchClanMembers,
   fetchClanRecentBattles,
+  removeFriendship,
+  sendFriendRequest,
   subscribeClan,
+  subscribeMyFriendships,
 } from '../services/firestoreService';
+import {
+  formatFriendActionError,
+  resolveMemberFriendshipState,
+} from '../utils/friendshipUi';
 import { AvatarBadge } from './AvatarBadge';
 import { ClanCrestSvg } from './ClanCrestSvg';
 
@@ -45,6 +65,12 @@ export function ClanDetailModal({
   const [members, setMembers] = useState<ClanMemberDoc[]>([]);
   const [recentBattles, setRecentBattles] = useState<ClanBattleDoc[]>([]);
   const [loadingDetails, setLoadingDetails] = useState(isAuthenticated);
+  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [selectedMember, setSelectedMember] = useState<ClanMemberDoc | null>(null);
+  const [friendActionLoading, setFriendActionLoading] = useState(false);
+  const [friendError, setFriendError] = useState<string | null>(null);
+
+  const myUid = userProfile?.uid ?? null;
 
   useEffect(() => {
     setLiveClan(initialClan);
@@ -55,6 +81,32 @@ export function ClanDetailModal({
       unsub();
     };
   }, [initialClan]);
+
+  useEffect(() => {
+    setSelectedMember(null);
+    setFriendError(null);
+  }, [initialClan.id]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !myUid) {
+      setFriendships([]);
+      return;
+    }
+
+    const unsub = subscribeMyFriendships(
+      myUid,
+      (list) => {
+        setFriendships(list);
+      },
+      (err) => {
+        setFriendError(formatFriendActionError(err, 'load'));
+      },
+    );
+
+    return () => {
+      unsub();
+    };
+  }, [isAuthenticated, myUid]);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -92,13 +144,83 @@ export function ClanDetailModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (selectedMember) {
+          setSelectedMember(null);
+          setFriendError(null);
+          return;
+        }
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, selectedMember]);
+
+  const memberFriendshipState = useMemo(() => {
+    if (!selectedMember) return null;
+    return resolveMemberFriendshipState(myUid, selectedMember.uid, friendships);
+  }, [friendships, myUid, selectedMember]);
+
+  const selectedFriendship = memberFriendshipState?.friendship ?? null;
+
+  useEffect(() => {
+    setFriendError(null);
+  }, [selectedMember?.uid, memberFriendshipState?.kind]);
+
+  const handleSendFriendRequest = async () => {
+    if (!myUid || !selectedMember || friendActionLoading) return;
+    if (selectedMember.uid === myUid) return;
+    if (selectedFriendship) {
+      if (selectedFriendship.status === 'accepted') {
+        setFriendError('Već ste prijatelji.');
+      } else if (selectedFriendship.requesterId === myUid) {
+        setFriendError('Zahtev je već poslat.');
+      } else {
+        setFriendError('Ovaj član ti je već poslao zahtev — klikni „Prihvati zahtev“.');
+      }
+      return;
+    }
+
+    setFriendActionLoading(true);
+    setFriendError(null);
+    try {
+      await sendFriendRequest(myUid, selectedMember.uid);
+    } catch (err) {
+      setFriendError(formatFriendActionError(err, 'send', selectedFriendship, myUid));
+    } finally {
+      setFriendActionLoading(false);
+    }
+  };
+
+  const handleAcceptFriendRequest = async () => {
+    if (!selectedFriendship || friendActionLoading) return;
+    setFriendActionLoading(true);
+    setFriendError(null);
+    try {
+      await acceptFriendRequest(selectedFriendship.id);
+    } catch (err) {
+      setFriendError(formatFriendActionError(err, 'accept', selectedFriendship, myUid));
+    } finally {
+      setFriendActionLoading(false);
+    }
+  };
+
+  const handleCancelFriendRequest = async () => {
+    if (!selectedFriendship || friendActionLoading) return;
+    setFriendActionLoading(true);
+    setFriendError(null);
+    try {
+      await removeFriendship(selectedFriendship.id);
+    } catch (err) {
+      setFriendError(formatFriendActionError(err, 'cancel', selectedFriendship, myUid));
+    } finally {
+      setFriendActionLoading(false);
+    }
+  };
 
   const faculty = NOVI_SAD_FACULTIES.find((f) => f.id === liveClan.facultyId);
+  const facultyDisplayName = faculty?.name ?? liveClan.facultyId.toUpperCase();
   const isMyClan = userProfile?.clanId === liveClan.id;
   const canChallenge =
     Boolean(userProfile) &&
@@ -106,6 +228,7 @@ export function ClanDetailModal({
     userProfile?.facultyId === liveClan.facultyId;
 
   return (
+    <>
     <div
       className="fixed inset-0 z-50 bg-[#1B120B]/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
       onClick={(e) => {
@@ -115,14 +238,14 @@ export function ClanDetailModal({
       aria-modal="true"
       aria-label={`Pregled klana ${liveClan.name}`}
     >
-      <div className="w-full max-w-3xl bg-[#F5ECD9] border border-[#B99C72] rounded-2xl shadow-[0_20px_50px_rgba(27,18,11,0.35)] overflow-hidden my-auto max-h-[90vh] flex flex-col">
+      <div className="relative w-full max-w-3xl bg-[#F5ECD9] border border-[#B99C72] rounded-2xl shadow-[0_20px_50px_rgba(27,18,11,0.35)] overflow-hidden my-auto max-h-[90vh] flex flex-col">
         {/* Header */}
         <div className="bg-[#EAD9BC] border-b border-[#B99C72] p-5 sm:p-6 flex items-start justify-between gap-4">
           <div className="flex items-center gap-4 min-w-0">
             <ClanCrestSvg config={liveClan.crestConfig} size={68} className="shrink-0" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#9E2A2B]">
-                <span>{faculty?.name ?? liveClan.facultyId.toUpperCase()}</span>
+                <span>{facultyDisplayName}</span>
                 {isMyClan && (
                   <>
                     <span>·</span>
@@ -205,39 +328,64 @@ export function ClanDetailModal({
                   </p>
                 ) : (
                   <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
-                    {members.map((m) => (
-                      <div
-                        key={m.uid}
-                        className="p-2.5 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] flex items-center justify-between gap-3"
-                      >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <AvatarBadge
-                            config={m.avatarConfig}
-                            username={m.username}
-                            size="sm"
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-sm font-semibold text-[#2A1D12] truncate">
-                                {m.username}
-                              </span>
-                              {m.role === 'captain' && (
-                                <Crown
-                                  className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0"
-                                  aria-label="Kapiten"
-                                />
-                              )}
-                            </div>
-                            <div className="text-[11px] text-[#5C442E]">
-                              {m.role === 'captain' ? 'Kapiten' : 'Član'}
+                    {members.map((m) => {
+                      const memberFriendship = myUid
+                        ? friendships.find((f) => f.participants.includes(m.uid))
+                        : undefined;
+                      const isFriend = memberFriendship?.status === 'accepted';
+                      const isSelected = selectedMember?.uid === m.uid;
+
+                      return (
+                        <button
+                          key={m.uid}
+                          type="button"
+                          onClick={() => {
+                            setSelectedMember(m);
+                            setFriendError(null);
+                          }}
+                          aria-label={`Otvori profil člana ${m.username}`}
+                          className={`w-full text-left p-2.5 rounded-xl border flex items-center justify-between gap-3 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#9E2A2B] ${
+                            isSelected
+                              ? 'bg-[#E3CFA9] border-[#9E2A2B]'
+                              : 'bg-[#EAD9BC] border-[#C7AE88] hover:border-[#9E2A2B] hover:bg-[#E5D2B0]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <AvatarBadge
+                              config={m.avatarConfig}
+                              username={m.username}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-sm font-semibold text-[#2A1D12] truncate">
+                                  {m.username}
+                                </span>
+                                {m.role === 'captain' && (
+                                  <Crown
+                                    className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0"
+                                    aria-label="Kapiten"
+                                  />
+                                )}
+                                {isFriend && (
+                                  <UserCheck
+                                    className="w-3.5 h-3.5 text-[#285E3A] shrink-0"
+                                    aria-label="Prijatelj"
+                                  />
+                                )}
+                              </div>
+                              <div className="text-[11px] text-[#5C442E]">
+                                {m.role === 'captain' ? 'Kapiten' : 'Član'}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        <span className="text-xs font-mono-nums font-bold text-[#9E2A2B] shrink-0">
-                          Nivo {m.level ?? 1}
-                        </span>
-                      </div>
-                    ))}
+                          <span className="inline-flex items-center gap-1 text-xs font-mono-nums font-bold text-[#9E2A2B] shrink-0">
+                            <span>Nivo {m.level ?? 1}</span>
+                            <ChevronRight className="w-3.5 h-3.5 text-[#73593E]" aria-hidden="true" />
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -303,5 +451,148 @@ export function ClanDetailModal({
         </div>
       </div>
     </div>
+
+    {/* Member Mini-Profile Popup */}
+    {selectedMember && (
+      <div
+        className="fixed inset-0 z-[60] bg-[#1B120B]/55 flex items-center justify-center p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setSelectedMember(null);
+                setFriendError(null);
+              }
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Profil člana ${selectedMember.username}`}
+          >
+            <div className="w-full max-w-sm bg-[#F5ECD9] border border-[#B99C72] rounded-2xl shadow-[0_20px_50px_rgba(27,18,11,0.45)] p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <AvatarBadge
+                    config={selectedMember.avatarConfig}
+                    username={selectedMember.username}
+                    size="lg"
+                  />
+                  <div className="min-w-0">
+                    <h3 className="text-lg font-bold text-[#2A1D12] truncate">
+                      {selectedMember.username}
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#5C442E] mt-0.5">
+                      <span className="inline-flex items-center gap-1 font-medium">
+                        {selectedMember.role === 'captain' && (
+                          <Crown
+                            className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {selectedMember.role === 'captain' ? 'Kapiten' : 'Član'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-nums font-bold text-[#9E2A2B]">
+                        Nivo {selectedMember.level ?? 1}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedMember(null);
+                    setFriendError(null);
+                  }}
+                  className="p-2 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] text-[#4F3B27] hover:text-[#9E2A2B] hover:border-[#9E2A2B] transition-colors shrink-0"
+                  aria-label="Zatvori profil člana"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="border-t border-[#D5C09D] pt-3 space-y-2 text-xs">
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="text-[#6A5037]">Klan</span>
+                  <span className="font-semibold text-[#2A1D12] text-right">
+                    {liveClan.name}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <span className="text-[#6A5037]">Fakultet</span>
+                  <span className="font-semibold text-[#2A1D12] text-right">
+                    {facultyDisplayName}
+                  </span>
+                </div>
+              </div>
+
+              {friendError && (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-xl bg-[#9E2A2B]/10 border border-[#9E2A2B]/30 text-xs text-[#9E2A2B] font-medium"
+                >
+                  {friendError}
+                </div>
+              )}
+
+              {memberFriendshipState &&
+                memberFriendshipState.kind !== 'self' &&
+                memberFriendshipState.kind !== 'unauthenticated' && (
+                <div className="border-t border-[#D5C09D] pt-3">
+                  {memberFriendshipState.kind === 'none' && (
+                    <button
+                      type="button"
+                      disabled={friendActionLoading}
+                      onClick={handleSendFriendRequest}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] disabled:opacity-60 text-[#FAF3E6] text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      {friendActionLoading ? 'Slanje...' : 'Dodaj prijatelja'}
+                    </button>
+                  )}
+                  {memberFriendshipState.kind === 'accepted' && (
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#3E6B48]/15 border border-[#3E6B48]/40 text-[#285E3A] text-xs font-semibold flex items-center justify-center gap-2 cursor-default"
+                    >
+                      Prijatelji ✓
+                    </button>
+                  )}
+                  {memberFriendshipState.kind === 'outgoing_pending' && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled
+                        className="flex-1 py-2.5 px-4 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] text-[#5C442E] text-xs font-semibold cursor-default"
+                      >
+                        Zahtev poslat
+                      </button>
+                      <button
+                        type="button"
+                        disabled={friendActionLoading}
+                        onClick={handleCancelFriendRequest}
+                        className="py-2.5 px-3 rounded-xl text-xs font-semibold text-[#9E2A2B] hover:bg-[#9E2A2B]/10 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        {friendActionLoading ? '...' : 'Otkaži'}
+                      </button>
+                    </div>
+                  )}
+                  {memberFriendshipState.kind === 'incoming_pending' && (
+                    <button
+                      type="button"
+                      disabled={friendActionLoading}
+                      onClick={handleAcceptFriendRequest}
+                      className="w-full py-2.5 px-4 rounded-xl bg-[#285E3A] hover:bg-[#1F4B2E] disabled:opacity-60 text-[#FAF3E6] text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Check className="w-4 h-4" />
+                      {friendActionLoading ? 'Prihvatanje...' : 'Prihvati zahtev'}
+                    </button>
+                  )}
+                </div>
+              )}
+        </div>
+      </div>
+    )}
+    </>
   );
 }
+

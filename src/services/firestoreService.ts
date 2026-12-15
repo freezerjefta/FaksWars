@@ -273,6 +273,28 @@ export async function fetchMyFriendships(uid: string): Promise<FriendshipDoc[]> 
   }
 }
 
+export function subscribeMyFriendships(
+  uid: string,
+  onData: (friendships: FriendshipDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendships'),
+    where('participants', 'array-contains', uid),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as FriendshipDoc));
+    },
+    (err) => {
+      console.error('subscribeMyFriendships error:', err);
+      onError?.(err);
+    },
+  );
+}
+
 export async function sendFriendRequest(myUid: string, targetUid: string): Promise<void> {
   if (myUid === targetUid) throw new Error('Ne možeš dodati sebe.');
   const pair = [myUid, targetUid].sort();
