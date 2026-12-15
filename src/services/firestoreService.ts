@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -13,6 +14,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import {
@@ -26,7 +28,6 @@ import {
 import type {
   AvatarConfig,
   BattleBoardDoc,
-  BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
   ClanMemberDoc,
@@ -307,8 +308,16 @@ export async function removeFriendship(friendshipId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// 5v5 Clan Battles
+// 5v5 Clan Battles & Real-Time Subscriptions
 // ---------------------------------------------------------------------------
+function readBattleSortMs(b: ClanBattleDoc): number {
+  if (typeof b.createdAtMs === 'number' && Number.isFinite(b.createdAtMs)) {
+    return b.createdAtMs;
+  }
+  const ts = b.createdAt as { toMillis?: () => number } | undefined;
+  return typeof ts?.toMillis === 'function' ? ts.toMillis() : 0;
+}
+
 export async function fetchFacultyBattles(facultyId: string): Promise<ClanBattleDoc[]> {
   try {
     const q = query(
@@ -318,56 +327,148 @@ export async function fetchFacultyBattles(facultyId: string): Promise<ClanBattle
     );
     const snap = await getDocs(q);
     const list = snap.docs.map((d) => d.data() as ClanBattleDoc);
-    return list.sort((a, b) => {
-      const am = typeof (a.createdAt as { toMillis?: () => number })?.toMillis === 'function'
-        ? (a.createdAt as { toMillis: () => number }).toMillis()
-        : 0;
-      const bm = typeof (b.createdAt as { toMillis?: () => number })?.toMillis === 'function'
-        ? (b.createdAt as { toMillis: () => number }).toMillis()
-        : 0;
-      return bm - am;
-    });
+    return list.sort((a, b) => readBattleSortMs(b) - readBattleSortMs(a));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'clan_battles');
   }
 }
 
-export async function fetchBattleBoards(battleId: string): Promise<BattleBoardDoc[]> {
-  try {
-    const q = query(
-      collection(db, 'clan_battles', battleId, 'boards'),
-      orderBy('boardNumber', 'asc'),
-      limit(5),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as BattleBoardDoc);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, `clan_battles/${battleId}/boards`);
-  }
+export async function fetchClanRecentBattles(
+  clanId: string,
+  facultyId: string,
+): Promise<ClanBattleDoc[]> {
+  const facBattles = await fetchFacultyBattles(facultyId);
+  return facBattles
+    .filter((b) => b.challengerClanId === clanId || b.defenderClanId === clanId)
+    .slice(0, 10);
 }
 
-export async function createClanBattleChallenge(params: {
-  defenderClanId: string;
-  challengerLineup: BattleLineupSlot[];
-}): Promise<ClanBattleDoc> {
-  const res = await apiFetch<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }>(
-    '/api/battle/create',
-    {
-      method: 'POST',
-      body: JSON.stringify(params),
+export function subscribeFacultyBattles(
+  facultyId: string,
+  onData: (battles: ClanBattleDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'clan_battles'),
+    where('facultyId', '==', facultyId),
+    limit(50),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as ClanBattleDoc)
+        .sort((a, b) => readBattleSortMs(b) - readBattleSortMs(a));
+      onData(list);
+    },
+    (err) => {
+      console.error('subscribeFacultyBattles error:', err);
+      onError?.(err);
     },
   );
-  return res.battle;
 }
 
-export async function acceptClanBattleChallenge(
+export function subscribeBattle(
   battleId: string,
-  defenderLineup: BattleLineupSlot[],
-): Promise<void> {
-  await apiFetch<{ ok: boolean }>('/api/battle/accept', {
+  onData: (battle: ClanBattleDoc | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'clan_battles', battleId),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as ClanBattleDoc) : null);
+    },
+    (err) => {
+      console.error(`subscribeBattle(${battleId}) error:`, err);
+      onError?.(err);
+    },
+  );
+}
+
+export function subscribeBattleBoards(
+  battleId: string,
+  onData: (boards: BattleBoardDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'clan_battles', battleId, 'boards'),
+    orderBy('boardNumber', 'asc'),
+    limit(5),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as BattleBoardDoc));
+    },
+    (err) => {
+      console.error(`subscribeBattleBoards(${battleId}) error:`, err);
+      onError?.(err);
+    },
+  );
+}
+
+export function subscribeClan(
+  clanId: string,
+  onData: (clan: ClanDoc | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'clans', clanId),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as ClanDoc) : null);
+    },
+    (err) => {
+      console.error(`subscribeClan(${clanId}) error:`, err);
+      onError?.(err);
+    },
+  );
+}
+
+export async function createClanBattleChallenge(
+  defenderClanId: string,
+): Promise<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }>('/api/battle/create', {
     method: 'POST',
-    body: JSON.stringify({ battleId, defenderLineup }),
+    body: JSON.stringify({ defenderClanId }),
   });
+}
+
+export async function claimBattleBoard(
+  battleId: string,
+  boardNumber: number,
+): Promise<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }>(
+    '/api/battle/claim-board',
+    {
+      method: 'POST',
+      body: JSON.stringify({ battleId, boardNumber }),
+    },
+  );
+}
+
+export async function unclaimBattleBoard(
+  battleId: string,
+  boardNumber: number,
+): Promise<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ battle: ClanBattleDoc; boards: BattleBoardDoc[] }>(
+    '/api/battle/unclaim-board',
+    {
+      method: 'POST',
+      body: JSON.stringify({ battleId, boardNumber }),
+    },
+  );
+}
+
+export async function finalizeBattle(
+  battleId: string,
+): Promise<{ battle: ClanBattleDoc; boards: BattleBoardDoc[]; finalized: boolean }> {
+  return apiFetch<{ battle: ClanBattleDoc; boards: BattleBoardDoc[]; finalized: boolean }>(
+    '/api/battle/finalize',
+    {
+      method: 'POST',
+      body: JSON.stringify({ battleId }),
+    },
+  );
 }
 
 export async function submitBattleBoardScore(params: {

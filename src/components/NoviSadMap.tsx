@@ -29,6 +29,7 @@ interface Props {
   onSelectFaculty: (facultyId: string) => void;
   userProfile: UserProfilePublic | null;
   onChallengeClan: (defenderClan: ClanDoc) => void;
+  onInspectClan: (clan: ClanDoc) => void;
 }
 
 const MAP_WIDTH = 1200;
@@ -41,6 +42,7 @@ export function NoviSadMap({
   onSelectFaculty,
   userProfile,
   onChallengeClan,
+  onInspectClan,
 }: Props) {
   const selectedFaculty: FacultyInfo =
     NOVI_SAD_FACULTIES.find((f) => f.id === selectedFacultyId) || NOVI_SAD_FACULTIES[0];
@@ -630,29 +632,35 @@ export function NoviSadMap({
                       >
                         #{idx + 1}
                       </span>
-                      <ClanCrestSvg config={clan.crestConfig} size={38} className="shrink-0" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-sm text-[#2A1D12] truncate">
-                            {clan.name}
-                          </span>
-                          {idx === 0 && (
-                            <Crown className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0" />
-                          )}
+                      <button
+                        type="button"
+                        onClick={() => onInspectClan(clan)}
+                        className="flex items-center gap-3 min-w-0 flex-1 text-left group focus:outline-none"
+                      >
+                        <ClanCrestSvg config={clan.crestConfig} size={38} className="shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-sm text-[#2A1D12] group-hover:text-[#9E2A2B] transition-colors truncate">
+                              {clan.name}
+                            </span>
+                            {idx === 0 && (
+                              <Crown className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0" />
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#5C442E] truncate">
+                            {formatClanSubtitle(clan.departmentName, clan.studyYear)}
+                          </p>
+                          <div className="flex items-center gap-2 text-[11px] text-[#6A5037] font-mono-nums mt-0.5">
+                            <span className="text-[#9E2A2B] font-bold">{clan.points} pts</span>
+                            <span>·</span>
+                            <span>{clan.wins}W / {clan.losses}L</span>
+                            <span>·</span>
+                            <span className="inline-flex items-center gap-1">
+                              <Users className="w-3 h-3" /> {clan.memberCount}
+                            </span>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-[#5C442E] truncate">
-                          {formatClanSubtitle(clan.departmentName, clan.studyYear)}
-                        </p>
-                        <div className="flex items-center gap-2 text-[11px] text-[#6A5037] font-mono-nums mt-0.5">
-                          <span className="text-[#9E2A2B] font-bold">{clan.points} pts</span>
-                          <span>·</span>
-                          <span>{clan.wins}W / {clan.losses}L</span>
-                          <span>·</span>
-                          <span className="inline-flex items-center gap-1">
-                            <Users className="w-3 h-3" /> {clan.memberCount}
-                          </span>
-                        </div>
-                      </div>
+                      </button>
                     </div>
 
                     {canChallenge && (

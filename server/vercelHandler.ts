@@ -49,29 +49,23 @@ function getApp(): Express {
 }
 
 function buildHealthSnapshot() {
-  let hmacError: string | null = null;
-  let firebaseError: string | null = null;
+  let ok = true;
 
   try {
     getGameHmacSecret();
   } catch (err) {
-    hmacError = err instanceof Error ? err.message : 'HMAC error';
+    ok = false;
+    console.error('Health check HMAC error:', err);
   }
 
   try {
     initFirebaseAdmin();
   } catch (err) {
-    firebaseError = err instanceof Error ? err.message : 'Firebase Admin error';
+    ok = false;
+    console.error('Health check Firebase Admin error:', err);
   }
 
-  return {
-    ok: !hmacError && !firebaseError,
-    vercel: process.env.VERCEL === '1',
-    hasHmacSecret: Boolean(process.env.GAME_HMAC_SECRET?.trim()),
-    hasServiceAccount: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT?.trim()),
-    hmacError,
-    firebaseError,
-  };
+  return { ok };
 }
 
 type VercelIncoming = IncomingMessage & {
@@ -106,8 +100,7 @@ export default function handler(req: VercelIncoming, res: ServerResponse) {
     const app = getApp();
     return app(req as unknown as Request, res as unknown as Response);
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : 'Greška pri inicijalizaciji servera.';
-    sendNodeJson(res, 500, { error: message });
+    console.error('Vercel handler 500 error:', err);
+    sendNodeJson(res, 500, { error: 'Došlo je do greške na serveru. Pokušaj ponovo.' });
   }
 }

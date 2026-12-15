@@ -12,9 +12,10 @@ interface Props {
   clans: ClanDoc[];
   facultyStates: FacultyFirestoreState[];
   userProfile: UserProfilePublic | null;
+  onInspectClan: (clan: ClanDoc) => void;
 }
 
-export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
+export function LeaderboardsView({ clans, facultyStates, userProfile, onInspectClan }: Props) {
   const [mode, setMode] = useState<'faculty' | 'city' | 'faculties_agg'>('faculty');
   const [selectedFacId, setSelectedFacId] = useState<string>(
     userProfile?.facultyId || NOVI_SAD_FACULTIES[0].id,
@@ -114,9 +115,11 @@ export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
                 Na ovom fakultetu još uvek nije osnovan nijedan klan.
               </div>
             ) : facultyClans.map((clan, idx) => (
-              <div
+              <button
                 key={clan.id}
-                className={`py-3.5 px-3 flex items-center justify-between gap-4 rounded-xl ${
+                type="button"
+                onClick={() => onInspectClan(clan)}
+                className={`w-full text-left py-3.5 px-3 flex items-center justify-between gap-4 rounded-xl transition-colors hover:bg-[#EAD9BC]/70 ${
                   userProfile?.clanId === clan.id ? 'bg-[#B47B2B]/14' : ''
                 }`}
               >
@@ -150,7 +153,7 @@ export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
                   </div>
                   <div className="text-base font-bold text-[#9E2A2B]">{clan.points} pts</div>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         </div>
@@ -166,9 +169,11 @@ export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
             ) : sortedCityClans.map((clan, idx) => {
               const fac = NOVI_SAD_FACULTIES.find((f) => f.id === clan.facultyId);
               return (
-                <div
+                <button
                   key={clan.id}
-                  className={`py-3.5 px-3 flex items-center justify-between gap-4 rounded-xl ${
+                  type="button"
+                  onClick={() => onInspectClan(clan)}
+                  className={`w-full text-left py-3.5 px-3 flex items-center justify-between gap-4 rounded-xl transition-colors hover:bg-[#EAD9BC]/70 ${
                     userProfile?.clanId === clan.id ? 'bg-[#B47B2B]/14' : ''
                   }`}
                 >
@@ -200,7 +205,7 @@ export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
                     </div>
                     <div className="text-base font-bold text-[#9E2A2B]">{clan.points} pts</div>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -237,9 +242,19 @@ export function LeaderboardsView({ clans, facultyStates, userProfile }: Props) {
                     <div className="text-xs text-[#5C442E] flex items-center gap-2 truncate">
                       <span>{item.faculty.shortName}</span>
                       <span>·</span>
-                      <span className="inline-flex items-center gap-1">
-                        <Shield className="w-3 h-3" /> Vodeći: {item.topClan?.name ?? 'Nema'}
-                      </span>
+                      {item.topClan ? (
+                        <button
+                          type="button"
+                          onClick={() => onInspectClan(item.topClan!)}
+                          className="inline-flex items-center gap-1 hover:text-[#9E2A2B] underline decoration-[#B99C72] underline-offset-2"
+                        >
+                          <Shield className="w-3 h-3" /> Vodeći: {item.topClan.name}
+                        </button>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Shield className="w-3 h-3" /> Vodeći: Nema
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

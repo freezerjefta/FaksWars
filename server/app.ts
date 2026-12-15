@@ -5,7 +5,6 @@ import {
   NOVI_SAD_FACULTIES,
 } from '../shared/noviSadData.ts';
 import type {
-  BattleLineupSlot,
   CrestConfig,
   MiniGameType,
 } from '../shared/types.ts';
@@ -102,6 +101,13 @@ function createRateLimiter(opts: {
 
 function sendError(res: express.Response, err: unknown, fallback: string) {
   if (err instanceof HttpError) {
+    if (err.status >= 500) {
+      console.error('Server HttpError:', err);
+      res.status(err.status).json({
+        error: err.status === 503 ? err.message : 'Došlo je do greške na serveru. Pokušaj ponovo.',
+      });
+      return;
+    }
     res.status(err.status).json({ error: err.message });
     return;
   }
@@ -154,6 +160,10 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
 
   app.use('/api/game', requireAuth, gameRateLimit);
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   // Public catalog
   app.get('/api/catalog', (_req, res) => {
     res.json({
@@ -174,6 +184,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     generatorSeed: string;
     battleId?: string;
     boardNumber?: number;
+    battleEndsAtMs?: number;
   }> {
     if (body?.battleId !== undefined && body?.battleId !== null && body?.battleId !== '') {
       const battleId = typeof body.battleId === 'string' ? body.battleId.trim() : '';
@@ -187,14 +198,21 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       ) {
         throw new HttpError(400, 'Neispravan ID bitke ili broj table.');
       }
-      const { seedKey } = await options.store.getBattleStartEligibility(
+      const { seedKey, battleEndsAtMs } = await options.store.getBattleStartEligibility(
         battleId,
         boardNumber,
         gameType,
         uid,
         nowMs,
       );
-      return { mode: 'battle', battleId, boardNumber, seedKey, generatorSeed: seedKey };
+      return {
+        mode: 'battle',
+        battleId,
+        boardNumber,
+        battleEndsAtMs,
+        seedKey,
+        generatorSeed: seedKey,
+      };
     }
 
     const seedKey = `practice_${gameType}_${crypto.randomUUID()}`;
@@ -236,9 +254,8 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
   app.post('/api/battle/create', requireAuth, async (req: AuthenticatedRequest, res) => {
     const defenderClanId =
       typeof req.body?.defenderClanId === 'string' ? req.body.defenderClanId.trim() : '';
-    const challengerLineup = req.body?.challengerLineup as BattleLineupSlot[] | undefined;
-    if (!defenderClanId || !Array.isArray(challengerLineup) || challengerLineup.length !== 5) {
-      res.status(400).json({ error: 'Nedostaje protivnički klan ili neispravna postava od 5 tabli.' });
+    if (!defenderClanId) {
+      res.status(400).json({ error: 'Nedostaje ID protivničkog klana.' });
       return;
     }
     try {
@@ -246,7 +263,6 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         {
           callerUid: req.uid!,
           defenderClanId,
-          challengerLineup,
         },
         now(),
       );
@@ -256,32 +272,65 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
   });
 
-  app.post('/api/battle/simulate-rival-board', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/battle/claim-board', requireAuth, async (req: AuthenticatedRequest, res) => {
     const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
-    if (!battleId) {
+    const boardNumber = Number(req.body?.boardNumber);
+    if (
+      !battleId ||
+      battleId.length > 128 ||
+      !Number.isInteger(boardNumber) ||
+      boardNumber < 1 ||
+      boardNumber > 5
+    ) {
+      res.status(400).json({ error: 'Neispravan ID bitke ili broj table (1–5).' });
+      return;
+    }
+    try {
+      const result = await options.store.claimBattleBoard(
+        { battleId, boardNumber, callerUid: req.uid! },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri zauzimanju table.');
+    }
+  });
+
+  app.post('/api/battle/unclaim-board', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
+    const boardNumber = Number(req.body?.boardNumber);
+    if (
+      !battleId ||
+      battleId.length > 128 ||
+      !Number.isInteger(boardNumber) ||
+      boardNumber < 1 ||
+      boardNumber > 5
+    ) {
+      res.status(400).json({ error: 'Neispravan ID bitke ili broj table (1–5).' });
+      return;
+    }
+    try {
+      const result = await options.store.unclaimBattleBoard(
+        { battleId, boardNumber, callerUid: req.uid! },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri odjavi sa table.');
+    }
+  });
+
+  app.post('/api/battle/finalize', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
+    if (!battleId || battleId.length > 128) {
       res.status(400).json({ error: 'Nedostaje ID bitke.' });
       return;
     }
     try {
-      const result = await options.store.simulateRivalBoards(battleId, req.uid!, now());
+      const result = await options.store.finalizeBattle(battleId, now());
       res.json(result);
     } catch (err) {
-      sendError(res, err, 'Greška pri simulaciji rivalskih tabli.');
-    }
-  });
-
-  app.post('/api/battle/accept', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
-    const defenderLineup = req.body?.defenderLineup as BattleLineupSlot[] | undefined;
-    if (!battleId || !Array.isArray(defenderLineup) || defenderLineup.length !== 5) {
-      res.status(400).json({ error: 'Nedostaje ID bitke ili neispravna postava.' });
-      return;
-    }
-    try {
-      const battle = await options.store.acceptBattle(battleId, req.uid!, defenderLineup, now());
-      res.json({ ok: true, battle });
-    } catch (err) {
-      sendError(res, err, 'Greška pri prihvatanju izazova.');
+      sendError(res, err, 'Greška pri finalizaciji bitke.');
     }
   });
 
@@ -356,7 +405,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'slagalica',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId ? { battleId: ctx.battleId, boardNumber: ctx.boardNumber } : {}),
+        ...(ctx.battleId
+          ? {
+              battleId: ctx.battleId,
+              boardNumber: ctx.boardNumber,
+              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+            }
+          : {}),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -458,7 +513,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'moj_broj',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId ? { battleId: ctx.battleId, boardNumber: ctx.boardNumber } : {}),
+        ...(ctx.battleId
+          ? {
+              battleId: ctx.battleId,
+              boardNumber: ctx.boardNumber,
+              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+            }
+          : {}),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -559,7 +620,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'spojnice',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId ? { battleId: ctx.battleId, boardNumber: ctx.boardNumber } : {}),
+        ...(ctx.battleId
+          ? {
+              battleId: ctx.battleId,
+              boardNumber: ctx.boardNumber,
+              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+            }
+          : {}),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -733,7 +800,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'skocko',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId ? { battleId: ctx.battleId, boardNumber: ctx.boardNumber } : {}),
+        ...(ctx.battleId
+          ? {
+              battleId: ctx.battleId,
+              boardNumber: ctx.boardNumber,
+              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+            }
+          : {}),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -906,7 +979,13 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'asocijacije',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId ? { battleId: ctx.battleId, boardNumber: ctx.boardNumber } : {}),
+        ...(ctx.battleId
+          ? {
+              battleId: ctx.battleId,
+              boardNumber: ctx.boardNumber,
+              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+            }
+          : {}),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -1193,6 +1272,11 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         typeof (err as { status?: unknown }).status === 'number'
           ? (err as { status: number }).status
           : 500;
+      if (status >= 500) {
+        console.error('Unhandled server error:', err);
+        res.status(status).json({ error: 'Došlo je do greške na serveru. Pokušaj ponovo.' });
+        return;
+      }
       const message =
         err instanceof Error && err.message
           ? err.message

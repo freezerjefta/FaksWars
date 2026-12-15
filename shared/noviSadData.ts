@@ -214,6 +214,10 @@ export function getDeterministicClanId(departmentId: string, studyYear: StudyYea
   return `${departmentId}_y${studyYear}`;
 }
 
+export const MAX_BOARDS_PER_PLAYER = 1;
+export const BATTLE_LINEUP_DURATION_MS = 2 * 60 * 60 * 1000; // 2 sata
+export const BATTLE_ACTIVE_DURATION_MS = 30 * 60 * 1000; // 30 minuta
+
 export function calculateBattlePoints(winnerYear: StudyYear, loserYear: StudyYear): number {
   const baseByLoserYear: Record<StudyYear, number> = {
     1: 100,

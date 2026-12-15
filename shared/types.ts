@@ -130,6 +130,8 @@ export interface BattleLineupSlot {
   username: string;
 }
 
+export type BattleStatus = 'lineup' | 'active' | 'completed' | 'expired' | 'cancelled';
+
 export interface ClanBattleDoc {
   id: string;
   facultyId: string;
@@ -146,13 +148,21 @@ export interface ClanBattleDoc {
   participantUids: string[];
   challengerLineup: BattleLineupSlot[];
   defenderLineup: BattleLineupSlot[];
-  status: 'pending_accept' | 'active' | 'completed' | 'expired';
+  status: BattleStatus;
   challengerScore: number;
   defenderScore: number;
+  challengerTotalPoints?: number;
+  defenderTotalPoints?: number;
+  challengerTotalTimeMs?: number;
+  defenderTotalTimeMs?: number;
   winnerClanId: string;
   pointsAwarded: number;
   isPlayoff: boolean;
   isRivalSimulation: boolean;
+  lineupExpiresAt: string;
+  startedAt?: string;
+  endsAt?: string;
+  finalizedAt?: string;
   expiresAt: string;
   createdAtMs?: number;
   createdAt?: unknown;
@@ -171,7 +181,7 @@ export interface BattleBoardDoc {
   challengerTimeMs: number;
   defenderPoints: number;
   defenderTimeMs: number;
-  winnerSide: 'pending' | 'challenger' | 'defender';
+  winnerSide: 'pending' | 'challenger' | 'defender' | 'draw';
   status: 'pending' | 'challenger_done' | 'defender_done' | 'resolved';
   updatedAt?: unknown;
 }

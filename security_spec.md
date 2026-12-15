@@ -22,8 +22,8 @@
    - Asocijacije enforces a server-side limit of **3 incorrect guesses per column (`A`, `B`, `V`, `G`) and 3 for `FINAL`**, locking exhausted targets.
 6. **Server-Authoritative 5v5 Battles & Playoff**:
    - Clients are completely barred from `create`, `update`, and `delete` on `clan_battles/{battleId}` and `clan_battles/{battleId}/boards/{boardNumber}`, as well as all writes on `playoff_tournaments/{tournamentId}`.
-   - `POST /api/battle/create` generates `battleId` (`crypto.randomUUID()`), validates same-faculty verified clan membership, enforces a **48-hour cooldown** between the same pair of clans and a **daily limit of 3 battles vs starter rivals** (Belgrade calendar day), assigns 5 boards, and writes battle + boards in one transaction.
-   - Acceptance (`/api/battle/accept`) and settlement (`/api/battle/submit-board`) run in Firestore transactions.
+   - `POST /api/battle/create` generates `battleId` (`crypto.randomUUID()`), validates same-faculty verified clan membership, enforces a **48-hour cooldown** between the same pair of clans and a **daily limit of 3 battles vs starter rivals** (Belgrade calendar day), creates 5 unassigned boards in `lineup` status (2h lineup window), and writes battle + boards in one transaction.
+   - Board claiming (`POST /api/battle/claim-board`, enforcing `MAX_BOARDS_PER_PLAYER = 1`), unclaiming (`POST /api/battle/unclaim-board`), board settlement (`POST /api/battle/submit-board`), and idempotent finalization (`POST /api/battle/finalize`) execute in Firestore transactions. Once all 10 slots (or 5 challenger slots vs starter bot) are claimed, the battle transitions to `active` for 30 minutes (`endsAt`).
    - Advancing Saturday Playoff rounds (`POST /api/playoff/advance`) requires `request.auth.token.admin == true`.
 
 ## 3. Dirty Dozen Payloads (Must Return PERMISSION_DENIED / HTTP 4xx)

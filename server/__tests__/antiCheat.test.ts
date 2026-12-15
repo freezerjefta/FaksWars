@@ -4,15 +4,17 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type {
   BattleBoardDoc,
-  BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
   UserProfilePublic,
 } from '../../shared/types.ts';
 import {
+  BATTLE_ACTIVE_DURATION_MS,
+  BATTLE_LINEUP_DURATION_MS,
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
+  MAX_BOARDS_PER_PLAYER,
 } from '../../shared/noviSadData.ts';
 import { createApiApp, type AuthVerifier } from '../app.ts';
 import { createFirestoreContentProvider } from '../contentCache.ts';
@@ -31,6 +33,11 @@ describe('Anti-cheat HTTP API enforcement', () => {
       if (token === 'token_p1') return { uid: 'player1', email: 'p1@uns.ac.rs', admin: false };
       if (token === 'token_p2') return { uid: 'player2', email: 'p2@uns.ac.rs', admin: false };
       if (token === 'token_admin') return { uid: 'admin1', email: 'admin@uns.ac.rs', admin: true };
+      const multiMatch = token.match(/^token_([cd][1-5])$/);
+      if (multiMatch) {
+        const uid = multiMatch[1];
+        return { uid, email: `${uid}@uns.ac.rs`, admin: false };
+      }
       throw new Error('Invalid token');
     },
   };
@@ -367,13 +374,7 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect((dupJoin.data.clan as ClanDoc).memberCount).toBe(2);
   });
 
-  it('server /api/battle/create enforces faculty match, 48h cooldown between same clans, and 3/day rival limit', async () => {
-    const lineupP1: BattleLineupSlot[] = [1, 2, 3, 4, 5].map((n) => ({
-      boardNumber: n,
-      uid: 'player1',
-      username: 'player1',
-    }));
-
+  it('server /api/battle/create starts in lineup without players and enforces faculty match, 48h cooldown, and 3/day rival limit', async () => {
     // Cross-faculty clan must be rejected
     store.clans.set('pmf_info_y2', {
       id: 'pmf_info_y2',
@@ -392,39 +393,38 @@ describe('Anti-cheat HTTP API enforcement', () => {
     });
     const crossFaculty = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'pmf_info_y2', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'pmf_info_y2' },
     });
     expect(crossFaculty.status).toBe(400);
 
-    // Real PvP challenge creates UUID battle & 5 unique game boards
+    // Real PvP challenge creates UUID lineup battle & 5 unassigned game boards
     const createdPvp = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'ftn_ra_y2' },
     });
     expect(createdPvp.status).toBe(200);
     const pvpBattle = createdPvp.data.battle as ClanBattleDoc;
     const pvpBoards = createdPvp.data.boards as BattleBoardDoc[];
     expect(pvpBattle.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(pvpBattle.status).toBe('lineup');
+    expect(pvpBattle.challengerLineup).toHaveLength(0);
+    expect(pvpBattle.defenderLineup).toHaveLength(0);
     expect(pvpBoards).toHaveLength(5);
     expect(new Set(pvpBoards.map((b) => b.gameType)).size).toBe(5);
+    expect(pvpBoards.every((b) => b.challengerUserId === '' && b.defenderUserId === '')).toBe(true);
 
     // Same clan pair within 48h -> 429 cooldown
     fakeNow += 24 * 3600 * 1000;
     const withinCooldown = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'ftn_ra_y2' },
     });
     expect(withinCooldown.status).toBe(429);
 
     // Even reverse direction (defender challenging challenger) within 48h -> 429
-    const lineupP2: BattleLineupSlot[] = [1, 2, 3, 4, 5].map((n) => ({
-      boardNumber: n,
-      uid: 'player2',
-      username: 'player2',
-    }));
     const reverseWithinCooldown = await api('/api/battle/create', {
       token: 'token_p2',
-      body: { defenderClanId: 'ftn_siit_y2', challengerLineup: lineupP2 },
+      body: { defenderClanId: 'ftn_siit_y2' },
     });
     expect(reverseWithinCooldown.status).toBe(429);
 
@@ -432,11 +432,11 @@ describe('Anti-cheat HTTP API enforcement', () => {
     fakeNow += 25 * 3600 * 1000;
     const afterCooldown = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'ftn_ra_y2', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'ftn_ra_y2' },
     });
     expect(afterCooldown.status).toBe(200);
 
-    // Starter rival daily limit: max 3 per Belgrade day
+    // Starter rival daily limit: max 3 per Belgrade day (pre-fills bot defender side, challenger starts empty)
     store.clans.set('ftn_rival_bot', {
       id: 'ftn_rival_bot',
       facultyId: 'ftn',
@@ -456,15 +456,19 @@ describe('Anti-cheat HTTP API enforcement', () => {
     for (let i = 1; i <= 3; i++) {
       const r = await api('/api/battle/create', {
         token: 'token_p1',
-        body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+        body: { defenderClanId: 'ftn_rival_bot' },
       });
       expect(r.status).toBe(200);
-      expect((r.data.boards as BattleBoardDoc[]).every((b) => b.status === 'defender_done')).toBe(true);
+      expect((r.data.battle as ClanBattleDoc).status).toBe('lineup');
+      const rBoards = r.data.boards as BattleBoardDoc[];
+      expect(rBoards.every((b) => b.status === 'defender_done' && b.challengerUserId === '')).toBe(
+        true,
+      );
     }
 
     const fourthRivalSameDay = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'ftn_rival_bot' },
     });
     expect(fourthRivalSameDay.status).toBe(429);
 
@@ -472,7 +476,7 @@ describe('Anti-cheat HTTP API enforcement', () => {
     fakeNow += 24 * 3600 * 1000;
     const nextDayRival = await api('/api/battle/create', {
       token: 'token_p1',
-      body: { defenderClanId: 'ftn_rival_bot', challengerLineup: lineupP1 },
+      body: { defenderClanId: 'ftn_rival_bot' },
     });
     expect(nextDayRival.status).toBe(200);
   });
@@ -502,7 +506,10 @@ describe('Anti-cheat HTTP API enforcement', () => {
       pointsAwarded: 0,
       isPlayoff: false,
       isRivalSimulation: false,
-      expiresAt: new Date(fakeNow + 86_400_000).toISOString(),
+      lineupExpiresAt: new Date(fakeNow).toISOString(),
+      startedAt: new Date(fakeNow).toISOString(),
+      endsAt: new Date(fakeNow + BATTLE_ACTIVE_DURATION_MS).toISOString(),
+      expiresAt: new Date(fakeNow + BATTLE_ACTIVE_DURATION_MS).toISOString(),
     });
     const bMap = new Map<number, BattleBoardDoc>();
     bMap.set(1, {
@@ -590,11 +597,11 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(settle.status).toBe(200);
     expect((settle.data.battle as ClanBattleDoc).status).toBe('completed');
     expect((settle.data.battle as ClanBattleDoc).winnerClanId).toBe('ftn_siit_y2');
-    expect(store.clans.get('ftn_siit_y2')!.points).toBe(130);
+    expect(store.clans.get('ftn_siit_y2')!.points).toBe(220); // 100 + 120 (year 2 vs year 2)
     expect(store.clans.get('ftn_siit_y2')!.wins).toBe(1);
     expect(store.clans.get('ftn_ra_y2')!.points).toBe(85);
     expect(store.clans.get('ftn_ra_y2')!.losses).toBe(1);
-    expect(store.faculties.get('ftn')!.totalPoints).toBe(30);
+    expect(store.faculties.get('ftn')!.totalPoints).toBe(105); // +120 - 15 net
 
     // Re-submitting the same session is rejected
     const replay = await api('/api/battle/submit-board', {
@@ -602,6 +609,423 @@ describe('Anti-cheat HTTP API enforcement', () => {
       body: { battleId, boardNumber: 1, sessionId: sid },
     });
     expect(replay.status).toBe(409);
+  });
+
+  describe('Lineup claim/unclaim, 30m window, finalize & unplayed boards', () => {
+    function seedTenMembers() {
+      for (let i = 1; i <= 5; i++) {
+        const cid = `c${i}`;
+        store.users.set(cid, makeUser(cid, 'ftn_siit_y2'));
+        store.clanMembers.get('ftn_siit_y2')!.set(cid, {
+          uid: cid,
+          username: cid,
+          role: i === 1 ? 'captain' : 'member',
+        });
+
+        const did = `d${i}`;
+        store.users.set(did, makeUser(did, 'ftn_ra_y2'));
+        store.clanMembers.get('ftn_ra_y2')!.set(did, {
+          uid: did,
+          username: did,
+          role: i === 1 ? 'captain' : 'member',
+        });
+      }
+    }
+
+    it('blocks claiming enemy clan board or more than MAX_BOARDS_PER_PLAYER, and supports unclaim during lineup', async () => {
+      expect(MAX_BOARDS_PER_PLAYER).toBe(1);
+      seedTenMembers();
+
+      // Third clan on FTN cannot claim boards of ftn_siit_y2 vs ftn_ra_y2
+      store.clans.set('ftn_e2_y2', {
+        id: 'ftn_e2_y2',
+        facultyId: 'ftn',
+        departmentId: 'ftn_e2',
+        departmentName: 'E2',
+        studyYear: 2,
+        name: 'E2 Tim',
+        crestConfig: DEFAULT_CREST_CONFIG,
+        points: 100,
+        wins: 0,
+        losses: 0,
+        memberCount: 5,
+        captainId: 'player1',
+        isStarterRival: false,
+      });
+      store.users.set('outsider', makeUser('outsider', 'ftn_e2_y2'));
+      store.clanMembers.set(
+        'ftn_e2_y2',
+        new Map([['outsider', { uid: 'outsider', username: 'outsider', role: 'captain' }]]),
+      );
+
+      // Starter rival battle for ftn_siit_y2
+      store.clans.set('ftn_rival_bot', {
+        id: 'ftn_rival_bot',
+        facultyId: 'ftn',
+        departmentId: 'ftn_e2',
+        departmentName: 'E2',
+        studyYear: 1,
+        name: 'FTN Bot',
+        crestConfig: DEFAULT_CREST_CONFIG,
+        points: 100,
+        wins: 0,
+        losses: 0,
+        memberCount: 5,
+        captainId: 'bot',
+        isStarterRival: true,
+      });
+
+      const createdBot = await api('/api/battle/create', {
+        token: 'token_p1',
+        body: { defenderClanId: 'ftn_rival_bot' },
+      });
+      const botBattleId = (createdBot.data.battle as ClanBattleDoc).id;
+
+      // Enemy clan player (player2 belongs to ftn_ra_y2) cannot claim board in SIIT vs Bot
+      const enemyClaim = await api('/api/battle/claim-board', {
+        token: 'token_p2',
+        body: { battleId: botBattleId, boardNumber: 1 },
+      });
+      expect(enemyClaim.status).toBe(403);
+
+      // PvP battle SIIT vs RA
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const battleId = (created.data.battle as ClanBattleDoc).id;
+
+      // c1 claims board 1
+      const c1Claim1 = await api('/api/battle/claim-board', {
+        token: 'token_c1',
+        body: { battleId, boardNumber: 1 },
+      });
+      expect(c1Claim1.status).toBe(200);
+
+      // c1 cannot claim board 2 while holding board 1 (MAX_BOARDS_PER_PLAYER = 1)
+      const c1Claim2 = await api('/api/battle/claim-board', {
+        token: 'token_c1',
+        body: { battleId, boardNumber: 2 },
+      });
+      expect(c1Claim2.status).toBe(409);
+
+      // c2 cannot unclaim c1's board 1
+      const c2Unclaim1 = await api('/api/battle/unclaim-board', {
+        token: 'token_c2',
+        body: { battleId, boardNumber: 1 },
+      });
+      expect(c2Unclaim1.status).toBe(403);
+
+      // c1 unclaims board 1, then successfully claims board 2
+      const c1Unclaim1 = await api('/api/battle/unclaim-board', {
+        token: 'token_c1',
+        body: { battleId, boardNumber: 1 },
+      });
+      expect(c1Unclaim1.status).toBe(200);
+
+      const c1Reclaim2 = await api('/api/battle/claim-board', {
+        token: 'token_c1',
+        body: { battleId, boardNumber: 2 },
+      });
+      expect(c1Reclaim2.status).toBe(200);
+    });
+
+    it('transitions to active with 30m window ONLY when all 10 slots are filled (and after 5 challenger slots vs starter bot)', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const battleId = (created.data.battle as ClanBattleDoc).id;
+
+      // Claim 9 of 10 slots
+      for (let i = 1; i <= 5; i++) {
+        const res = await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        expect(res.status).toBe(200);
+        expect((res.data.battle as ClanBattleDoc).status).toBe('lineup');
+      }
+      for (let i = 1; i <= 4; i++) {
+        const res = await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        expect(res.status).toBe(200);
+        expect((res.data.battle as ClanBattleDoc).status).toBe('lineup');
+      }
+
+      // Cannot start game while still in lineup
+      const prematureStart = await api('/api/game/slagalica/start', {
+        token: 'token_c1',
+        body: { battleId, boardNumber: 1 },
+      });
+      expect(prematureStart.status).toBe(400);
+
+      // 10th slot fills the battle -> immediately active with 30m endsAt!
+      const tenth = await api('/api/battle/claim-board', {
+        token: 'token_d5',
+        body: { battleId, boardNumber: 5 },
+      });
+      expect(tenth.status).toBe(200);
+      const activeBattle = tenth.data.battle as ClanBattleDoc;
+      expect(activeBattle.status).toBe('active');
+      expect(new Date(activeBattle.startedAt!).getTime()).toBe(fakeNow);
+      expect(new Date(activeBattle.endsAt!).getTime()).toBe(fakeNow + BATTLE_ACTIVE_DURATION_MS);
+
+      // Starter rival bot: pre-filled 5 defender slots, starts on 5th challenger claim
+      store.clans.set('ftn_rival_bot', {
+        id: 'ftn_rival_bot',
+        facultyId: 'ftn',
+        departmentId: 'ftn_e2',
+        departmentName: 'E2',
+        studyYear: 1,
+        name: 'FTN Bot',
+        crestConfig: DEFAULT_CREST_CONFIG,
+        points: 100,
+        wins: 0,
+        losses: 0,
+        memberCount: 5,
+        captainId: 'bot',
+        isStarterRival: true,
+      });
+      const botCreated = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_rival_bot' },
+      });
+      const botBattleId = (botCreated.data.battle as ClanBattleDoc).id;
+
+      for (let i = 1; i <= 4; i++) {
+        const r = await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId: botBattleId, boardNumber: i },
+        });
+        expect((r.data.battle as ClanBattleDoc).status).toBe('lineup');
+      }
+      const fifth = await api('/api/battle/claim-board', {
+        token: 'token_c5',
+        body: { battleId: botBattleId, boardNumber: 5 },
+      });
+      expect((fifth.data.battle as ClanBattleDoc).status).toBe('active');
+    });
+
+    it('rejects starting or submitting after 30 minutes and idempotently finalizes only after expiry', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const createdBattle = created.data.battle as ClanBattleDoc;
+      const createdBoards = created.data.boards as BattleBoardDoc[];
+      const battleId = createdBattle.id;
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      const slagalicaBoard = createdBoards.find((b) => b.gameType === 'slagalica')!;
+      const mojBrojBoard = createdBoards.find((b) => b.gameType === 'moj_broj')!;
+      const spojniceBoard = createdBoards.find((b) => b.gameType === 'spojnice')!;
+
+      // Finalize before 30m expires does nothing
+      const earlyFinalize = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(earlyFinalize.status).toBe(200);
+      expect(earlyFinalize.data.finalized).toBe(false);
+      expect(store.clans.get('ftn_siit_y2')!.points).toBe(100);
+      expect(store.clans.get('ftn_ra_y2')!.points).toBe(100);
+
+      // Slagalica owner plays their board cleanly BEFORE expiry; unplayed sides stay 0
+      const slagalicaToken = `token_c${slagalicaBoard.boardNumber}`;
+      const startB1 = await api('/api/game/slagalica/start', {
+        token: slagalicaToken,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      expect(startB1.status).toBe(200);
+      const s1 = String(startB1.data.sessionId);
+      const bestWord = store.sessions.get(s1)!.bestWord!;
+      await api('/api/game/slagalica/submit', {
+        token: slagalicaToken,
+        body: { sessionId: s1, word: bestWord },
+      });
+      const settleB1 = await api('/api/battle/submit-board', {
+        token: slagalicaToken,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: s1 },
+      });
+      expect(settleB1.status).toBe(200);
+
+      // Moj broj owner starts their board just 5 seconds before 30m deadline
+      const mojBrojToken = `token_c${mojBrojBoard.boardNumber}`;
+      fakeNow += BATTLE_ACTIVE_DURATION_MS - 5_000;
+      const startB2 = await api('/api/game/moj-broj/start', {
+        token: mojBrojToken,
+        body: { battleId, boardNumber: mojBrojBoard.boardNumber },
+      });
+      expect(startB2.status).toBe(200);
+      const s2 = String(startB2.data.sessionId);
+
+      // Advance 6 seconds past endsAt (now >= endsAt)
+      fakeNow += 6_000;
+
+      // Submitting in-progress session after 30m expires is rejected
+      const lateSubmit = await api('/api/game/moj-broj/submit', {
+        token: mojBrojToken,
+        body: { sessionId: s2, expression: '100' },
+      });
+      expect(lateSubmit.status).toBe(400);
+
+      // Starting another board after 30m is rejected (and auto-finalizes battle!)
+      const lateStart = await api('/api/game/spojnice/start', {
+        token: `token_c${spojniceBoard.boardNumber}`,
+        body: { battleId, boardNumber: spojniceBoard.boardNumber },
+      });
+      expect(lateStart.status).toBe(400);
+
+      // Calling finalize after auto-finalization is idempotent and does NOT double-award points!
+      const secondFinalize = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(secondFinalize.status).toBe(200);
+      expect(secondFinalize.data.finalized).toBe(false);
+
+      // Verify Slagalica board won by challenger (defender unplayed = 0 pts), other 4 unplayed on both sides = draw
+      const finalBattle = secondFinalize.data.battle as ClanBattleDoc;
+      const finalBoards = secondFinalize.data.boards as BattleBoardDoc[];
+      expect(finalBattle.status).toBe('completed');
+      expect(finalBattle.challengerScore).toBe(1);
+      expect(finalBattle.defenderScore).toBe(0);
+      for (const b of finalBoards) {
+        if (b.boardNumber === slagalicaBoard.boardNumber) {
+          expect(b.winnerSide).toBe('challenger');
+          expect(b.defenderPoints).toBe(0);
+        } else {
+          expect(b.winnerSide).toBe('draw');
+          expect(b.challengerPoints).toBe(0);
+          expect(b.defenderPoints).toBe(0);
+        }
+      }
+
+      // Points awarded exactly once: SIIT 100 + 120 = 220, RA 100 - 15 = 85
+      expect(store.clans.get('ftn_siit_y2')!.points).toBe(220);
+      expect(store.clans.get('ftn_siit_y2')!.wins).toBe(1);
+      expect(store.clans.get('ftn_ra_y2')!.points).toBe(85);
+      expect(store.clans.get('ftn_ra_y2')!.losses).toBe(1);
+    });
+
+    it('marks completely unplayed expired battle as expired with 0 points awarded', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const battleId = (created.data.battle as ClanBattleDoc).id;
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      fakeNow += BATTLE_ACTIVE_DURATION_MS + 1_000;
+      const fin = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(fin.status).toBe(200);
+      expect(fin.data.finalized).toBe(true);
+      const b = fin.data.battle as ClanBattleDoc;
+      expect(b.status).toBe('expired');
+      expect(b.winnerClanId).toBe('');
+      expect(b.pointsAwarded).toBe(0);
+      expect(store.clans.get('ftn_siit_y2')!.points).toBe(100);
+      expect(store.clans.get('ftn_ra_y2')!.points).toBe(100);
+    });
+
+    it('cancels lineup battle after 2 hours with 0 points awarded', async () => {
+      const created = await api('/api/battle/create', {
+        token: 'token_p1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const battleId = (created.data.battle as ClanBattleDoc).id;
+
+      // Before 2h -> finalize does nothing
+      const before2h = await api('/api/battle/finalize', {
+        token: 'token_p1',
+        body: { battleId },
+      });
+      expect(before2h.data.finalized).toBe(false);
+
+      // Advance past 2 hours
+      fakeNow += BATTLE_LINEUP_DURATION_MS + 1_000;
+      const after2h = await api('/api/battle/finalize', {
+        token: 'token_p1',
+        body: { battleId },
+      });
+      expect(after2h.status).toBe(200);
+      expect(after2h.data.finalized).toBe(true);
+      const cancelled = after2h.data.battle as ClanBattleDoc;
+      expect(cancelled.status).toBe('cancelled');
+      expect(cancelled.pointsAwarded).toBe(0);
+      expect(store.clans.get('ftn_siit_y2')!.points).toBe(100);
+      expect(store.clans.get('ftn_ra_y2')!.points).toBe(100);
+      expect(store.faculties.get('ftn')!.totalPoints).toBe(0);
+    });
+  });
+
+  it('exposes sanitized /api/health and hides internal details on 500 errors', async () => {
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as Record<string, unknown>;
+    expect(Object.keys(healthJson)).toEqual(['ok']);
+    expect(healthJson.ok).toBe(true);
+
+    // Trigger an internal 500 HttpError from store
+    const failingStore = new InMemoryServerStore();
+    failingStore.createBattle = async () => {
+      throw new HttpError(500, 'SECRET_INTERNAL_STACK_LEAK');
+    };
+    const errApp = createApiApp({
+      auth: authVerifier,
+      store: failingStore,
+      now: () => fakeNow,
+    });
+    const errServer = await new Promise<http.Server>((resolve) => {
+      const s = errApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = errServer.address() as { port: number };
+      const r = await fetch(`http://127.0.0.1:${addr.port}/api/battle/create`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token_p1',
+        },
+        body: JSON.stringify({ defenderClanId: 'ftn_ra_y2' }),
+      });
+      expect(r.status).toBe(500);
+      const body = (await r.json()) as { error?: string };
+      expect(body.error).toBe('Došlo je do greške na serveru. Pokušaj ponovo.');
+      expect(JSON.stringify(body)).not.toContain('SECRET_INTERNAL_STACK_LEAK');
+    } finally {
+      await new Promise<void>((resolve) => errServer.close(() => resolve()));
+    }
   });
 
   it('restricts playoff advance to admin claim and rate-limits /api/game/* per uid', async () => {

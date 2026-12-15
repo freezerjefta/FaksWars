@@ -138,18 +138,26 @@
         "participantUids": { "type": "array" },
         "challengerLineup": { "type": "array" },
         "defenderLineup": { "type": "array" },
-        "status": { "type": "string", "enum": ["pending_accept", "active", "completed", "expired"] },
+        "status": { "type": "string", "enum": ["lineup", "active", "completed", "expired", "cancelled"] },
         "challengerScore": { "type": "integer" },
         "defenderScore": { "type": "integer" },
+        "challengerTotalPoints": { "type": "integer" },
+        "defenderTotalPoints": { "type": "integer" },
+        "challengerTotalTimeMs": { "type": "integer" },
+        "defenderTotalTimeMs": { "type": "integer" },
         "winnerClanId": { "type": "string", "maxLength": 128 },
         "pointsAwarded": { "type": "integer" },
         "isPlayoff": { "type": "boolean" },
         "isRivalSimulation": { "type": "boolean" },
+        "lineupExpiresAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "endsAt": { "type": "string", "format": "date-time" },
+        "finalizedAt": { "type": "string", "format": "date-time" },
         "expiresAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "facultyId", "challengerClanId", "defenderClanId", "challengerClanName", "defenderClanName", "challengerSubtitle", "defenderSubtitle", "challengerYear", "defenderYear", "challengerCaptainId", "defenderCaptainId", "participantUids", "challengerLineup", "defenderLineup", "status", "challengerScore", "defenderScore", "winnerClanId", "pointsAwarded", "isPlayoff", "isRivalSimulation", "expiresAt", "createdAt", "updatedAt"]
+      "required": ["id", "facultyId", "challengerClanId", "defenderClanId", "challengerClanName", "defenderClanName", "challengerSubtitle", "defenderSubtitle", "challengerYear", "defenderYear", "challengerCaptainId", "defenderCaptainId", "participantUids", "challengerLineup", "defenderLineup", "status", "challengerScore", "defenderScore", "winnerClanId", "pointsAwarded", "isPlayoff", "isRivalSimulation", "lineupExpiresAt", "expiresAt", "createdAt", "updatedAt"]
     },
     "BattleBoard": {
       "title": "BattleBoard",
@@ -167,7 +175,7 @@
         "challengerTimeMs": { "type": "integer" },
         "defenderPoints": { "type": "integer" },
         "defenderTimeMs": { "type": "integer" },
-        "winnerSide": { "type": "string", "enum": ["pending", "challenger", "defender"] },
+        "winnerSide": { "type": "string", "enum": ["pending", "challenger", "defender", "draw"] },
         "status": { "type": "string", "enum": ["pending", "challenger_done", "defender_done", "resolved"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

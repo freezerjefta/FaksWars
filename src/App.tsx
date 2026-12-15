@@ -42,15 +42,17 @@ import {
   fetchAllClans,
   fetchAllFaculties,
   fetchClanById,
-  fetchFacultyBattles,
   fetchMyFriendships,
   fetchOrBuildPlayoffTournament,
   getUserProfile,
   joinMyClanOnServer,
+  subscribeClan,
+  subscribeFacultyBattles,
   updateClanIdentity,
   updateUserAvatar,
 } from './services/firestoreService';
 import { ClanBattlesAndPlayoffView } from './components/ClanBattlesAndPlayoffView';
+import { ClanDetailModal } from './components/ClanDetailModal';
 import { CrestBuilderModal } from './components/CrestBuilderModal';
 import { InstallPromptModal } from './components/InstallPromptModal';
 import { LeaderboardsView } from './components/LeaderboardsView';
@@ -118,6 +120,7 @@ export default function App() {
   const [playoff, setPlayoff] = useState<PlayoffTournamentDoc | null>(null);
 
   const [preselectedDefender, setPreselectedDefender] = useState<ClanDoc | null>(null);
+  const [inspectedClan, setInspectedClan] = useState<ClanDoc | null>(null);
   const [showCrestModal, setShowCrestModal] = useState(false);
   const [authError, setAuthError] = useState('');
   const [popupBlocked, setPopupBlocked] = useState(false);
@@ -182,11 +185,7 @@ export default function App() {
       setPlayoff(po);
 
       if (userProfile) {
-        const [facBattles, myFriends] = await Promise.all([
-          fetchFacultyBattles(userProfile.facultyId),
-          fetchMyFriendships(userProfile.uid),
-        ]);
-        setBattles(facBattles);
+        const myFriends = await fetchMyFriendships(userProfile.uid);
         setFriendships(myFriends);
       }
     } catch (err) {
@@ -248,6 +247,33 @@ export default function App() {
       unsub();
     };
   }, [loadWorldData]);
+
+  // Live onSnapshot listeners for user's clan & faculty battles (auto-cleanup on logout/change)
+  useEffect(() => {
+    if (!firebaseUser || !profile) {
+      setBattles([]);
+      return;
+    }
+
+    const unsubBattles = subscribeFacultyBattles(profile.facultyId, (liveList) => {
+      setBattles(liveList);
+    });
+
+    const unsubClan = subscribeClan(profile.clanId, (liveClan) => {
+      if (!liveClan) return;
+      setClans((prev) => {
+        const exists = prev.some((c) => c.id === liveClan.id);
+        return exists
+          ? prev.map((c) => (c.id === liveClan.id ? liveClan : c))
+          : [liveClan, ...prev];
+      });
+    });
+
+    return () => {
+      unsubBattles();
+      unsubClan();
+    };
+  }, [firebaseUser, profile?.uid, profile?.facultyId, profile?.clanId]);
 
   async function handleGoogleLogin() {
     if (signingIn) return;
@@ -361,6 +387,27 @@ export default function App() {
     setActiveTab('battles');
   }
 
+  const handleInspectClan = useCallback(
+    async (clanOrId: ClanDoc | string) => {
+      if (typeof clanOrId !== 'string') {
+        setInspectedClan(clanOrId);
+        return;
+      }
+      const existing = clans.find((c) => c.id === clanOrId);
+      if (existing) {
+        setInspectedClan(existing);
+        return;
+      }
+      try {
+        const fetched = await fetchClanById(clanOrId);
+        if (fetched) setInspectedClan(fetched);
+      } catch {
+        // Ignore if missing
+      }
+    },
+    [clans],
+  );
+
   const navItems: Array<{ id: TabKey; label: string; icon: typeof MapIcon }> = [
     { id: 'map', label: 'Mapa', icon: MapIcon },
     { id: 'battles', label: 'Bitke', icon: Swords },
@@ -472,6 +519,7 @@ export default function App() {
             onSelectFaculty={setSelectedFacultyId}
             userProfile={profile}
             onChallengeClan={handleChallengeFromMap}
+            onInspectClan={handleInspectClan}
           />
         )}
 
@@ -480,6 +528,7 @@ export default function App() {
             clans={clans}
             facultyStates={facultyStates}
             userProfile={profile}
+            onInspectClan={handleInspectClan}
           />
         )}
 
@@ -539,6 +588,7 @@ export default function App() {
             preselectedDefender={preselectedDefender}
             onClearPreselected={() => setPreselectedDefender(null)}
             onOpenCrestBuilder={() => setShowCrestModal(true)}
+            onInspectClan={handleInspectClan}
             onRefreshAll={() => loadWorldData(profile)}
             onRefreshProfile={refreshMyProfile}
           />
@@ -633,6 +683,16 @@ export default function App() {
           clan={myClan}
           onSave={handleSaveCrest}
           onClose={() => setShowCrestModal(false)}
+        />
+      )}
+
+      {inspectedClan && (
+        <ClanDetailModal
+          clan={inspectedClan}
+          userProfile={profile}
+          isAuthenticated={Boolean(firebaseUser)}
+          onChallengeClan={handleChallengeFromMap}
+          onClose={() => setInspectedClan(null)}
         />
       )}
 
