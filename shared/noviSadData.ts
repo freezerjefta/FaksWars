@@ -337,6 +337,110 @@ export const DEFAULT_CREST_CONFIG: CrestConfig = {
   emblem: 'crown',
 };
 
+const VALID_CREST_SHIELDS: ReadonlySet<string> = new Set(['classic', 'hexagon', 'round', 'cyber']);
+const VALID_CREST_PATTERNS: ReadonlySet<string> = new Set([
+  'solid',
+  'vertical',
+  'diagonal',
+  'checker',
+  'chevron',
+  'cross',
+  'lightning',
+  'rings',
+  'halves',
+]);
+const VALID_CREST_FINISHES: ReadonlySet<string> = new Set([
+  'matte',
+  'metallic',
+  'carbon',
+  'marble',
+  'gradient',
+  'brushed',
+]);
+const VALID_CREST_EMBLEMS: ReadonlySet<string> = new Set([
+  'code',
+  'atom',
+  'book',
+  'crown',
+  'wolf',
+  'owl',
+  'compass',
+  'bolt',
+  'swords',
+  'shield_star',
+  'flask',
+  'flame',
+]);
+const CREST_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+export function isValidCrestConfig(raw: unknown): raw is CrestConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const c = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'shield',
+    'primaryColor',
+    'secondaryColor',
+    'borderColor',
+    'pattern',
+    'finish',
+    'emblem',
+  ]);
+  for (const key of Object.keys(c)) {
+    if (!allowedKeys.has(key)) return false;
+  }
+  return (
+    typeof c.shield === 'string' &&
+    VALID_CREST_SHIELDS.has(c.shield) &&
+    typeof c.pattern === 'string' &&
+    VALID_CREST_PATTERNS.has(c.pattern) &&
+    typeof c.finish === 'string' &&
+    VALID_CREST_FINISHES.has(c.finish) &&
+    typeof c.emblem === 'string' &&
+    VALID_CREST_EMBLEMS.has(c.emblem) &&
+    typeof c.primaryColor === 'string' &&
+    CREST_HEX_COLOR_RE.test(c.primaryColor) &&
+    typeof c.secondaryColor === 'string' &&
+    CREST_HEX_COLOR_RE.test(c.secondaryColor) &&
+    typeof c.borderColor === 'string' &&
+    CREST_HEX_COLOR_RE.test(c.borderColor)
+  );
+}
+
+export function sanitizeCrestConfig(raw: unknown): CrestConfig {
+  if (!isValidCrestConfig(raw)) {
+    return { ...DEFAULT_CREST_CONFIG };
+  }
+  return {
+    shield: raw.shield,
+    primaryColor: raw.primaryColor,
+    secondaryColor: raw.secondaryColor,
+    borderColor: raw.borderColor,
+    pattern: raw.pattern,
+    finish: raw.finish,
+    emblem: raw.emblem,
+  };
+}
+
+export function sanitizeAvatarConfig(cfg: AvatarConfig): AvatarConfig {
+  const badges = Array.isArray(cfg.badges)
+    ? cfg.badges.filter((b): b is string => typeof b === 'string').slice(0, 10)
+    : [];
+  const validCustomUrl =
+    typeof cfg.customDataUrl === 'string' &&
+    cfg.customDataUrl.startsWith('data:image/') &&
+    cfg.customDataUrl.length < 60000
+      ? cfg.customDataUrl
+      : undefined;
+
+  return {
+    avatarId: cfg.avatarId || DEFAULT_AVATAR_CONFIG.avatarId,
+    frameId: cfg.frameId || DEFAULT_AVATAR_CONFIG.frameId,
+    bgId: cfg.bgId || DEFAULT_AVATAR_CONFIG.bgId,
+    badges,
+    ...(validCustomUrl ? { customDataUrl: validCustomUrl } : {}),
+  };
+}
+
 
 const belgradeDateFormatter = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Europe/Belgrade',

@@ -5,13 +5,13 @@ import {
   BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
-  DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
   getBelgradeDateString,
   MAX_BOARDS_PER_PLAYER,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
+  sanitizeCrestConfig,
 } from '../shared/noviSadData.ts';
 import type {
   BattleBoardDoc,
@@ -30,6 +30,7 @@ import {
   computeBattleFinalSummary,
   getBattleEndsAtMs,
   getBattleLineupExpiresAtMs,
+  type PrivateBoardScoreDoc,
   resolveBoardOutcome,
 } from './battleLogic.ts';
 import {
@@ -341,7 +342,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             departmentName: dept.name,
             studyYear: user.studyYear,
             name: cleanName,
-            crestConfig: customCrestConfig ?? DEFAULT_CREST_CONFIG,
+            crestConfig: sanitizeCrestConfig(customCrestConfig),
             points: 0,
             wins: 0,
             losses: 0,
@@ -412,9 +413,11 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const defenderClanRef = db.collection('clans').doc(defenderClanId);
         const callerMemberRef = challengerClanRef.collection('members').doc(callerUid);
 
+        const cooldownCutoff = nowMs - 48 * 3600 * 1000;
         const facultyBattlesQuery = db
           .collection('clan_battles')
-          .where('facultyId', '==', caller.facultyId);
+          .where('facultyId', '==', caller.facultyId)
+          .where('createdAtMs', '>=', cooldownCutoff);
 
         const [
           challengerClanSnap,
@@ -445,7 +448,6 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           throw new HttpError(400, 'Klan bitke se mogu igrati isključivo unutar istog fakulteta.');
         }
 
-        const cooldownCutoff = nowMs - 48 * 3600 * 1000;
         const todayBelgrade = getBelgradeDateString(nowMs);
         let rivalBattlesToday = 0;
 
@@ -548,8 +550,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const boardDocs: BattleBoardDoc[] = generatedBoards.map((gb) => {
           const dSlot = defenderLineup[gb.boardNumber - 1];
 
-          let defenderPoints = 0;
-          let defenderTimeMs = 0;
+          let realDefenderPoints = 0;
+          let realDefenderTimeMs = 0;
           let boardStatus: BattleBoardDoc['status'] = 'pending';
 
           if (isRivalSim) {
@@ -559,8 +561,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
               gb.gameType,
               defenderClan.studyYear,
             );
-            defenderPoints = sim.points;
-            defenderTimeMs = sim.timeMs;
+            realDefenderPoints = sim.points;
+            realDefenderTimeMs = sim.timeMs;
             boardStatus = 'defender_done';
           }
 
@@ -574,8 +576,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             defenderUsername: dSlot?.username ?? '',
             challengerPoints: 0,
             challengerTimeMs: 0,
-            defenderPoints,
-            defenderTimeMs,
+            defenderPoints: 0,
+            defenderTimeMs: 0,
             winnerSide: 'pending',
             status: boardStatus,
           };
@@ -583,6 +585,19 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           const boardRef = battleRef.collection('boards').doc(String(gb.boardNumber));
           tx.set(boardRef, {
             ...boardDoc,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          const privateScoreDoc: PrivateBoardScoreDoc = {
+            boardNumber: gb.boardNumber,
+            challengerPoints: 0,
+            challengerTimeMs: 0,
+            defenderPoints: realDefenderPoints,
+            defenderTimeMs: realDefenderTimeMs,
+          };
+          const privateScoreRef = battleRef.collection('private_scores').doc(String(gb.boardNumber));
+          tx.set(privateScoreRef, {
+            ...privateScoreDoc,
             updatedAt: FieldValue.serverTimestamp(),
           });
 
@@ -882,10 +897,16 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
           battleRef.collection('boards').doc(String(n)),
         );
-        const [battleSnap, ...boardSnaps] = await Promise.all([
+        const privateScoreRefs = [1, 2, 3, 4, 5].map((n) =>
+          battleRef.collection('private_scores').doc(String(n)),
+        );
+        const [battleSnap, ...restSnaps] = await Promise.all([
           tx.get(battleRef),
           ...boardRefs.map((r) => tx.get(r)),
+          ...privateScoreRefs.map((r) => tx.get(r)),
         ]);
+        const boardSnaps = restSnaps.slice(0, 5);
+        const privateScoreSnaps = restSnaps.slice(5, 10);
 
         if (!battleSnap.exists) {
           throw new HttpError(404, 'Bitka nije pronađena.');
@@ -893,6 +914,13 @@ export function createFirestoreStore(db: Firestore): ServerStore {
 
         const battle = battleSnap.data() as ClanBattleDoc;
         const boards = boardSnaps.filter((s) => s.exists).map((s) => s.data() as BattleBoardDoc);
+        const privateScoreMap = new Map<number, PrivateBoardScoreDoc>();
+        for (const s of privateScoreSnaps) {
+          if (s.exists) {
+            const ps = s.data() as PrivateBoardScoreDoc;
+            privateScoreMap.set(ps.boardNumber, ps);
+          }
+        }
 
         if (
           battle.finalizedAt ||
@@ -947,7 +975,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         ]);
 
         const resolvedBoards = boards.map((b) =>
-          resolveBoardOutcome(b, battle.isRivalSimulation),
+          resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
         );
 
         const cClan = cClanSnap.exists ? (cClanSnap.data() as ClanDoc) : null;
@@ -1269,13 +1297,19 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
           battleRef.collection('boards').doc(String(n)),
         );
+        const privateScoreRefs = [1, 2, 3, 4, 5].map((n) =>
+          battleRef.collection('private_scores').doc(String(n)),
+        );
 
-        const [sessionSnap, battleSnap, userSnap, ...boardSnaps] = await Promise.all([
+        const [sessionSnap, battleSnap, userSnap, ...restSnaps] = await Promise.all([
           tx.get(sessionRef),
           tx.get(battleRef),
           tx.get(userRef),
           ...boardRefs.map((r) => tx.get(r)),
+          ...privateScoreRefs.map((r) => tx.get(r)),
         ]);
+        const boardSnaps = restSnaps.slice(0, 5);
+        const privateScoreSnaps = restSnaps.slice(5, 10);
 
         if (!sessionSnap.exists) {
           throw new HttpError(404, 'Sesija igre nije pronađena.');
@@ -1346,6 +1380,13 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const existingBoards = boardSnaps
           .filter((s) => s.exists)
           .map((s) => s.data() as BattleBoardDoc);
+        const privateScoreMap = new Map<number, PrivateBoardScoreDoc>();
+        for (const s of privateScoreSnaps) {
+          if (s.exists) {
+            const ps = s.data() as PrivateBoardScoreDoc;
+            privateScoreMap.set(ps.boardNumber, ps);
+          }
+        }
         const cClan = cClanSnap.exists ? (cClanSnap.data() as ClanDoc) : null;
         const dClan = dClanSnap.exists ? (dClanSnap.data() as ClanDoc) : null;
 
@@ -1356,7 +1397,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         ) {
           if (nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS && !battle.finalizedAt) {
             const resolvedBoards = existingBoards.map((b) =>
-              resolveBoardOutcome(b, battle.isRivalSimulation),
+              resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
             );
             const summary = computeBattleFinalSummary(
               battle,
@@ -1472,10 +1513,16 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const points = session.finalPoints;
         const timeMs = session.finalTimeMs;
 
-        const nextChallengerPts = side === 'challenger' ? points : targetBoard.challengerPoints;
-        const nextChallengerTime = side === 'challenger' ? timeMs : targetBoard.challengerTimeMs;
-        const nextDefenderPts = side === 'defender' ? points : targetBoard.defenderPoints;
-        const nextDefenderTime = side === 'defender' ? timeMs : targetBoard.defenderTimeMs;
+        const existingPrivate = privateScoreMap.get(boardNumber);
+        const prevChallengerPts = existingPrivate?.challengerPoints ?? targetBoard.challengerPoints;
+        const prevChallengerTime = existingPrivate?.challengerTimeMs ?? targetBoard.challengerTimeMs;
+        const prevDefenderPts = existingPrivate?.defenderPoints ?? targetBoard.defenderPoints;
+        const prevDefenderTime = existingPrivate?.defenderTimeMs ?? targetBoard.defenderTimeMs;
+
+        const realChallengerPts = side === 'challenger' ? points : prevChallengerPts;
+        const realChallengerTime = side === 'challenger' ? timeMs : prevChallengerTime;
+        const realDefenderPts = side === 'defender' ? points : prevDefenderPts;
+        const realDefenderTime = side === 'defender' ? timeMs : prevDefenderTime;
 
         const bothDone =
           (side === 'challenger' &&
@@ -1488,25 +1535,44 @@ export function createFirestoreStore(db: Firestore): ServerStore {
 
         if (bothDone) {
           nextBoardStatus = 'resolved';
-          if (nextChallengerPts > nextDefenderPts) {
+          if (realChallengerPts > realDefenderPts) {
             winnerSide = 'challenger';
-          } else if (nextDefenderPts > nextChallengerPts) {
+          } else if (realDefenderPts > realChallengerPts) {
             winnerSide = 'defender';
-          } else if (nextChallengerTime < nextDefenderTime) {
+          } else if (realChallengerTime < realDefenderTime) {
             winnerSide = 'challenger';
-          } else if (nextDefenderTime < nextChallengerTime) {
+          } else if (realDefenderTime < realChallengerTime) {
             winnerSide = 'defender';
           } else {
             winnerSide = 'draw';
           }
         }
 
+        const nextPrivateScore: PrivateBoardScoreDoc = {
+          boardNumber,
+          challengerPoints: realChallengerPts,
+          challengerTimeMs: realChallengerTime,
+          defenderPoints: realDefenderPts,
+          defenderTimeMs: realDefenderTime,
+        };
+        privateScoreMap.set(boardNumber, nextPrivateScore);
+
+        tx.set(privateScoreRefs[targetIdx], {
+          ...nextPrivateScore,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        const publicChallengerPts = bothDone ? realChallengerPts : 0;
+        const publicChallengerTime = bothDone ? realChallengerTime : 0;
+        const publicDefenderPts = bothDone ? realDefenderPts : 0;
+        const publicDefenderTime = bothDone ? realDefenderTime : 0;
+
         const updatedBoard: BattleBoardDoc = {
           ...targetBoard,
-          challengerPoints: nextChallengerPts,
-          challengerTimeMs: nextChallengerTime,
-          defenderPoints: nextDefenderPts,
-          defenderTimeMs: nextDefenderTime,
+          challengerPoints: publicChallengerPts,
+          challengerTimeMs: publicChallengerTime,
+          defenderPoints: publicDefenderPts,
+          defenderTimeMs: publicDefenderTime,
           winnerSide,
           status: nextBoardStatus,
         };
@@ -1532,19 +1598,40 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         let finalizedAt = battle.finalizedAt;
 
         tx.update(boardRefs[targetIdx], {
-          challengerPoints: nextChallengerPts,
-          challengerTimeMs: nextChallengerTime,
-          defenderPoints: nextDefenderPts,
-          defenderTimeMs: nextDefenderTime,
+          challengerPoints: publicChallengerPts,
+          challengerTimeMs: publicChallengerTime,
+          defenderPoints: publicDefenderPts,
+          defenderTimeMs: publicDefenderTime,
           winnerSide,
           status: nextBoardStatus,
           updatedAt: FieldValue.serverTimestamp(),
         });
 
         if (shouldCompleteNow) {
+          const resolvedBoards = mergedBoards.map((b) =>
+            resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
+          );
+          for (let i = 0; i < boardSnaps.length; i++) {
+            const bNum = i + 1;
+            if (bNum === boardNumber || !boardSnaps[i]?.exists) continue;
+            const prev = boardSnaps[i].data() as BattleBoardDoc;
+            const next = resolvedBoards.find((rb) => rb.boardNumber === prev.boardNumber);
+            if (next && prev.status !== 'resolved') {
+              tx.update(boardRefs[i], {
+                challengerPoints: next.challengerPoints,
+                challengerTimeMs: next.challengerTimeMs,
+                defenderPoints: next.defenderPoints,
+                defenderTimeMs: next.defenderTimeMs,
+                winnerSide: next.winnerSide,
+                status: 'resolved',
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            }
+          }
+
           const summary = computeBattleFinalSummary(
             battle,
-            mergedBoards,
+            resolvedBoards,
             cClan?.studyYear ?? battle.challengerYear,
             dClan?.studyYear ?? battle.defenderYear,
           );

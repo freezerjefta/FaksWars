@@ -1136,6 +1136,292 @@ describe('Anti-cheat HTTP API enforcement', () => {
       expect(finalBattle.challengerScore).toBe(1);
       expect(finalBattle.defenderScore).toBe(0);
     });
+
+    it('hides PvP board points/times before resolved and reveals them on resolve or finalize', async () => {
+      seedTenMembers();
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_ra_y2' },
+      });
+      const createdBattle = created.data.battle as ClanBattleDoc;
+      const createdBoards = created.data.boards as BattleBoardDoc[];
+      const battleId = createdBattle.id;
+
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+        await api('/api/battle/claim-board', {
+          token: `token_d${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      const slagalicaBoard = createdBoards.find((b) => b.gameType === 'slagalica')!;
+      const mojBrojBoard = createdBoards.find((b) => b.gameType === 'moj_broj')!;
+
+      // Board A (Slagalica): Challenger submits first -> public board hides score/time!
+      const cSlagStart = await api('/api/game/slagalica/start', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      const cSlagSid = String(cSlagStart.data.sessionId);
+      const bestWord = store.sessions.get(cSlagSid)!.bestWord!;
+      await api('/api/game/slagalica/submit', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { sessionId: cSlagSid, word: bestWord },
+      });
+      const cSlagSettle = await api('/api/battle/submit-board', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: cSlagSid },
+      });
+      expect(cSlagSettle.status).toBe(200);
+      const hiddenBoard = store.boards.get(battleId)!.get(slagalicaBoard.boardNumber)!;
+      expect(hiddenBoard.status).toBe('challenger_done');
+      expect(hiddenBoard.challengerPoints).toBe(0);
+      expect(hiddenBoard.challengerTimeMs).toBe(0);
+      expect(hiddenBoard.defenderPoints).toBe(0);
+      expect(hiddenBoard.defenderTimeMs).toBe(0);
+      const privSlag = store.privateScores.get(battleId)!.get(slagalicaBoard.boardNumber)!;
+      expect(privSlag.challengerPoints).toBeGreaterThan(0);
+
+      // Defender submits Board A -> status becomes 'resolved' and BOTH scores/times are revealed!
+      const dSlagStart = await api('/api/game/slagalica/start', {
+        token: `token_d${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      const dSlagSid = String(dSlagStart.data.sessionId);
+      await api('/api/game/slagalica/submit', {
+        token: `token_d${slagalicaBoard.boardNumber}`,
+        body: { sessionId: dSlagSid, word: bestWord },
+      });
+      const dSlagSettle = await api('/api/battle/submit-board', {
+        token: `token_d${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: dSlagSid },
+      });
+      expect(dSlagSettle.status).toBe(200);
+      const revealedBoard = store.boards.get(battleId)!.get(slagalicaBoard.boardNumber)!;
+      expect(revealedBoard.status).toBe('resolved');
+      expect(revealedBoard.challengerPoints).toBe(privSlag.challengerPoints);
+      expect(revealedBoard.defenderPoints).toBeGreaterThan(0);
+
+      // Board B (Moj broj): only Challenger plays before finalize -> still hidden until finalize
+      const cMbStart = await api('/api/game/moj-broj/start', {
+        token: `token_c${mojBrojBoard.boardNumber}`,
+        body: { battleId, boardNumber: mojBrojBoard.boardNumber },
+      });
+      const cMbSid = String(cMbStart.data.sessionId);
+      const mbTarget = store.sessions.get(cMbSid)!.target!;
+      const mbNums = store.sessions.get(cMbSid)!.numbers!;
+      await api('/api/game/moj-broj/submit', {
+        token: `token_c${mojBrojBoard.boardNumber}`,
+        body: { sessionId: cMbSid, expression: String(mbNums[0]) },
+      });
+      await api('/api/battle/submit-board', {
+        token: `token_c${mojBrojBoard.boardNumber}`,
+        body: { battleId, boardNumber: mojBrojBoard.boardNumber, sessionId: cMbSid },
+      });
+      const hiddenMb = store.boards.get(battleId)!.get(mojBrojBoard.boardNumber)!;
+      expect(hiddenMb.status).toBe('challenger_done');
+      expect(hiddenMb.challengerPoints).toBe(0);
+      expect(hiddenMb.challengerTimeMs).toBe(0);
+      const privMb = store.privateScores.get(battleId)!.get(mojBrojBoard.boardNumber)!;
+      expect(mbTarget).toBeGreaterThan(0);
+
+      // Finalize reveals single-sided Board B onto the public board doc
+      fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS;
+      const fin = await api('/api/battle/finalize', {
+        token: 'token_c1',
+        body: { battleId },
+      });
+      expect(fin.status).toBe(200);
+      const finalizedMb = store.boards.get(battleId)!.get(mojBrojBoard.boardNumber)!;
+      expect(finalizedMb.status).toBe('resolved');
+      expect(finalizedMb.challengerPoints).toBe(privMb.challengerPoints);
+      expect(finalizedMb.challengerTimeMs).toBe(privMb.challengerTimeMs);
+    });
+
+    it('hides starter rival bot scores until challenger finishes the board', async () => {
+      seedTenMembers();
+      store.clans.set('ftn_rival_bot', {
+        id: 'ftn_rival_bot',
+        facultyId: 'ftn',
+        departmentId: 'ftn_e2',
+        departmentName: 'E2',
+        studyYear: 1,
+        name: 'FTN Bot',
+        crestConfig: DEFAULT_CREST_CONFIG,
+        points: 100,
+        wins: 0,
+        losses: 0,
+        memberCount: 5,
+        captainId: 'bot',
+        isStarterRival: true,
+      });
+
+      const created = await api('/api/battle/create', {
+        token: 'token_c1',
+        body: { defenderClanId: 'ftn_rival_bot' },
+      });
+      expect(created.status).toBe(200);
+      const battleId = (created.data.battle as ClanBattleDoc).id;
+      const initialBoards = created.data.boards as BattleBoardDoc[];
+
+      // Bot scores must be hidden on public board docs while privateScores holds real bot scores
+      for (const b of initialBoards) {
+        expect(b.status).toBe('defender_done');
+        expect(b.defenderPoints).toBe(0);
+        expect(b.defenderTimeMs).toBe(0);
+        const priv = store.privateScores.get(battleId)!.get(b.boardNumber)!;
+        expect(priv.defenderPoints).toBeGreaterThan(0);
+        expect(priv.defenderTimeMs).toBeGreaterThan(0);
+      }
+
+      for (let i = 1; i <= 5; i++) {
+        await api('/api/battle/claim-board', {
+          token: `token_c${i}`,
+          body: { battleId, boardNumber: i },
+        });
+      }
+
+      const slagalicaBoard = initialBoards.find((b) => b.gameType === 'slagalica')!;
+      const start = await api('/api/game/slagalica/start', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber },
+      });
+      const sid = String(start.data.sessionId);
+      const bestWord = store.sessions.get(sid)!.bestWord!;
+      await api('/api/game/slagalica/submit', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { sessionId: sid, word: bestWord },
+      });
+      const settle = await api('/api/battle/submit-board', {
+        token: `token_c${slagalicaBoard.boardNumber}`,
+        body: { battleId, boardNumber: slagalicaBoard.boardNumber, sessionId: sid },
+      });
+      expect(settle.status).toBe(200);
+
+      const resolved = store.boards.get(battleId)!.get(slagalicaBoard.boardNumber)!;
+      const priv = store.privateScores.get(battleId)!.get(slagalicaBoard.boardNumber)!;
+      expect(resolved.status).toBe('resolved');
+      expect(resolved.challengerPoints).toBe(priv.challengerPoints);
+      expect(resolved.defenderPoints).toBe(priv.defenderPoints);
+      expect(resolved.defenderTimeMs).toBe(priv.defenderTimeMs);
+    });
+  });
+
+  it('validates crestConfig in /api/clan/join and falls back to DEFAULT_CREST_CONFIG on invalid values', async () => {
+    store.users.set('player1', makeUser('player1', 'ftn_eet_y1'));
+    store.users.get('player1')!.studyYear = 1;
+    store.users.set('player2', makeUser('player2', 'ftn_psi_y1'));
+    store.users.get('player2')!.studyYear = 1;
+
+    // Invalid crestConfig (bad shield, non-hex color, extra keys) -> DEFAULT_CREST_CONFIG
+    const invalidJoin = await api('/api/clan/join', {
+      token: 'token_p1',
+      body: {
+        customClanName: 'EET Legija',
+        customCrestConfig: {
+          shield: 'invalid_shield',
+          primaryColor: 'red',
+          secondaryColor: '#fff',
+          borderColor: '#123456',
+          pattern: 'chevron',
+          finish: 'metallic',
+          emblem: 'crown',
+          extraField: true,
+        },
+      },
+    });
+    expect(invalidJoin.status).toBe(200);
+    expect((invalidJoin.data.clan as ClanDoc).crestConfig).toEqual(DEFAULT_CREST_CONFIG);
+
+    // Valid crestConfig -> preserved accurately
+    const validCrest = {
+      shield: 'hexagon',
+      primaryColor: '#112233',
+      secondaryColor: '#AABBCC',
+      borderColor: '#FFFFFF',
+      pattern: 'lightning',
+      finish: 'carbon',
+      emblem: 'atom',
+    } as const;
+    const validJoin = await api('/api/clan/join', {
+      token: 'token_p2',
+      body: {
+        customClanName: 'PSI Legija',
+        customCrestConfig: validCrest,
+      },
+    });
+    expect(validJoin.status).toBe(200);
+    expect((validJoin.data.clan as ClanDoc).crestConfig).toEqual(validCrest);
+  });
+
+  it('applies 48h query filter in createBattle and orderBy createdAtMs desc with composite index', async () => {
+    // Seed an old battle > 48h ago between the same pair: should NOT trigger 48h cooldown
+    store.battles.set('old_battle_49h', {
+      id: 'old_battle_49h',
+      facultyId: 'ftn',
+      challengerClanId: 'ftn_siit_y2',
+      defenderClanId: 'ftn_ra_y2',
+      challengerClanName: 'SIIT Legija',
+      defenderClanName: 'RA Tim',
+      challengerSubtitle: 'SIIT',
+      defenderSubtitle: 'RA',
+      challengerYear: 2,
+      defenderYear: 2,
+      challengerCaptainId: 'player1',
+      defenderCaptainId: 'player2',
+      participantUids: ['player1', 'player2'],
+      challengerLineup: [],
+      defenderLineup: [],
+      status: 'completed',
+      challengerScore: 3,
+      defenderScore: 2,
+      winnerClanId: 'ftn_siit_y2',
+      pointsAwarded: 120,
+      isPlayoff: false,
+      isRivalSimulation: false,
+      lineupExpiresAt: new Date(fakeNow - 49 * 3600 * 1000).toISOString(),
+      expiresAt: new Date(fakeNow - 49 * 3600 * 1000).toISOString(),
+      createdAtMs: fakeNow - 49 * 3600 * 1000,
+    });
+
+    const allowed = await api('/api/battle/create', {
+      token: 'token_p1',
+      body: { defenderClanId: 'ftn_ra_y2' },
+    });
+    expect(allowed.status).toBe(200);
+
+    // Static verification of server query filter, client orderBy, and firestore.indexes.json
+    const storeSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/store.ts'), 'utf8');
+    expect(storeSrc).toContain(".where('createdAtMs', '>=', cooldownCutoff)");
+
+    const fsSvcSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/services/firestoreService.ts'),
+      'utf8',
+    );
+    const orderByMatches = fsSvcSrc.match(/orderBy\('createdAtMs',\s*'desc'\)/g) ?? [];
+    expect(orderByMatches.length).toBeGreaterThanOrEqual(2);
+
+    const indexesRaw = fs.readFileSync(
+      path.resolve(process.cwd(), 'firestore.indexes.json'),
+      'utf8',
+    );
+    const indexesJson = JSON.parse(indexesRaw) as {
+      indexes: Array<{
+        collectionGroup: string;
+        fields: Array<{ fieldPath: string; order: string }>;
+      }>;
+    };
+    const battleIdx = indexesJson.indexes.find((i) => i.collectionGroup === 'clan_battles');
+    expect(battleIdx).toBeDefined();
+    expect(battleIdx!.fields).toEqual([
+      { fieldPath: 'facultyId', order: 'ASCENDING' },
+      { fieldPath: 'createdAtMs', order: 'DESCENDING' },
+    ]);
   });
 
   it('exposes sanitized /api/health and hides internal details on 500 errors', async () => {
@@ -1225,6 +1511,19 @@ describe('Anti-cheat HTTP API enforcement', () => {
     expect(rules).toContain('!exists(/databases/$(database)/documents/users_public/$(request.auth.uid))');
     expect(rules).toContain('existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid))');
     expect(rules).toContain('getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.usernameLower == usernameLower');
+
+    // private_scores completely blocked to clients
+    expect(rules).toMatch(
+      /match \/clan_battles\/\{battleId\}\/private_scores\/\{boardNumber\}\s*\{\s*allow read, write: if false;\s*\}/,
+    );
+
+    // avatarConfig validation on users_public and clans/{id}/members
+    expect(rules).toContain('cfg.badges.size() <= 10');
+    expect(rules).toContain('cfg.customDataUrl.size() < 60000');
+    expect(rules).toContain("cfg.customDataUrl.matches('^data:image/.*')");
+    expect(rules).toContain('isValidAvatarConfig(data.avatarConfig)');
+    expect(rules).toMatch(/function isValidUserPublic[\s\S]*isValidAvatarConfig\(data\.avatarConfig\)/);
+    expect(rules).toMatch(/function isValidClanMember[\s\S]*isValidAvatarConfig\(data\.avatarConfig\)/);
   });
 
   it('throws 503 in production when game_content has no active sets instead of using TEST_FIXTURES', async () => {

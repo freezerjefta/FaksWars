@@ -62,9 +62,18 @@ export function buildLineupsFromBoards(
   };
 }
 
+export interface PrivateBoardScoreDoc {
+  boardNumber: number;
+  challengerPoints: number;
+  challengerTimeMs: number;
+  defenderPoints: number;
+  defenderTimeMs: number;
+}
+
 export function resolveBoardOutcome(
   board: BattleBoardDoc,
   isRivalSimulation: boolean,
+  privateScore?: PrivateBoardScoreDoc,
 ): BattleBoardDoc {
   if (board.status === 'resolved') {
     return board;
@@ -86,10 +95,11 @@ export function resolveBoardOutcome(
     };
   }
 
-  const cPts = cPlayed ? board.challengerPoints : 0;
-  const cTime = cPlayed ? board.challengerTimeMs : 0;
-  const dPts = dPlayed || isRivalSimulation ? board.defenderPoints : 0;
-  const dTime = dPlayed || isRivalSimulation ? board.defenderTimeMs : 0;
+  const cPts = cPlayed ? (privateScore?.challengerPoints ?? board.challengerPoints) : 0;
+  const cTime = cPlayed ? (privateScore?.challengerTimeMs ?? board.challengerTimeMs) : 0;
+  const dPts = dPlayed || isRivalSimulation ? (privateScore?.defenderPoints ?? board.defenderPoints) : 0;
+  const dTime =
+    dPlayed || isRivalSimulation ? (privateScore?.defenderTimeMs ?? board.defenderTimeMs) : 0;
 
   let winnerSide: BattleBoardDoc['winnerSide'];
   if (cPts > dPts) {

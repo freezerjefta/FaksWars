@@ -24,6 +24,7 @@ import {
   getDeterministicClanId,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
+  sanitizeAvatarConfig,
 } from '../../shared/noviSadData';
 import type {
   AvatarConfig,
@@ -217,13 +218,14 @@ export async function updateUserAvatar(
   profile: UserProfilePublic,
   avatarConfig: AvatarConfig,
 ): Promise<UserProfilePublic> {
+  const safeConfig = sanitizeAvatarConfig(avatarConfig);
   try {
     await updateDoc(doc(db, 'users_public', profile.uid), {
-      avatarConfig,
+      avatarConfig: safeConfig,
       updatedAt: serverTimestamp(),
     });
     await updateDoc(doc(db, 'clans', profile.clanId, 'members', profile.uid), {
-      avatarConfig,
+      avatarConfig: safeConfig,
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users_public/${profile.uid}`);
@@ -231,7 +233,7 @@ export async function updateUserAvatar(
 
   return {
     ...profile,
-    avatarConfig,
+    avatarConfig: safeConfig,
   };
 }
 
@@ -323,6 +325,7 @@ export async function fetchFacultyBattles(facultyId: string): Promise<ClanBattle
     const q = query(
       collection(db, 'clan_battles'),
       where('facultyId', '==', facultyId),
+      orderBy('createdAtMs', 'desc'),
       limit(50),
     );
     const snap = await getDocs(q);
@@ -351,6 +354,7 @@ export function subscribeFacultyBattles(
   const q = query(
     collection(db, 'clan_battles'),
     where('facultyId', '==', facultyId),
+    orderBy('createdAtMs', 'desc'),
     limit(50),
   );
   return onSnapshot(

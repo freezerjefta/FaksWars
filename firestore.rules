@@ -121,6 +121,22 @@ service cloud.firestore {
         && isInitialGameStatEntry(stats.asocijacije);
     }
 
+    function isValidAvatarConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll(['avatarId', 'frameId', 'bgId', 'badges'])
+        && cfg.keys().hasOnly(['avatarId', 'customDataUrl', 'frameId', 'bgId', 'badges'])
+        && isValidShortText(cfg.avatarId, 1, 64)
+        && cfg.frameId in ['iron', 'amber_steel', 'emerald_circuit', 'royal_gold', 'champion_crown']
+        && cfg.bgId in ['obsidian', 'danube_night', 'crimson_forge', 'campus_emerald']
+        && cfg.badges is list
+        && cfg.badges.size() <= 10
+        && (cfg.badges.size() == 0 || cfg.badges[0] is string)
+        && (!('customDataUrl' in cfg)
+            || (cfg.customDataUrl is string
+                && cfg.customDataUrl.size() < 60000
+                && cfg.customDataUrl.matches('^data:image/.*')));
+    }
+
     function isValidUserPublic(data, uid) {
       return data.keys().hasAll([
           'uid', 'username', 'usernameLower', 'facultyId', 'departmentId',
@@ -149,7 +165,7 @@ service cloud.firestore {
         && data.xp is int && data.xp >= 0 && data.xp <= 10000000
         && data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 3650
         && isValidShortText(data.lastActiveDate, 8, 24)
-        && data.avatarConfig is map
+        && isValidAvatarConfig(data.avatarConfig)
         && data.gameStats is map
         && data.achievements is list && data.achievements.size() <= 40
         && data.createdAt is timestamp
@@ -294,7 +310,7 @@ service cloud.firestore {
         && isValidShortText(data.username, 3, 24)
         && data.role in ['captain', 'member']
         && data.level is int && data.level >= 1 && data.level <= 200
-        && data.avatarConfig is map
+        && isValidAvatarConfig(data.avatarConfig)
         && data.joinedAt is timestamp;
     }
 
@@ -377,6 +393,10 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(battleId) && isValidId(boardNumber);
       allow list: if isSignedIn() && isValidId(battleId);
       allow create, update, delete: if false;
+    }
+
+    match /clan_battles/{battleId}/private_scores/{boardNumber} {
+      allow read, write: if false;
     }
 
     // -------------------------------------------------------------------------

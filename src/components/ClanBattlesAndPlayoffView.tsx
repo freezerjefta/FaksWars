@@ -824,11 +824,15 @@ export function ClanBattlesAndPlayoffView({
                                 {board.challengerUsername || 'Slobodno mesto'}
                               </span>{' '}
                               <span className="font-mono-nums text-[#5C442E]">
-                                ({board.challengerPoints} pts
-                                {board.challengerTimeMs > 0
-                                  ? ` / ${(board.challengerTimeMs / 1000).toFixed(2)}s`
-                                  : ''}
-                                )
+                                {board.status === 'resolved'
+                                  ? `(${board.challengerPoints} pts${
+                                      board.challengerTimeMs > 0
+                                        ? ` / ${(board.challengerTimeMs / 1000).toFixed(2)}s`
+                                        : ''
+                                    })`
+                                  : board.status === 'challenger_done'
+                                    ? '(Odigrano · skriveno)'
+                                    : '(Čeka se)'}
                               </span>
                             </div>
 
@@ -843,11 +847,15 @@ export function ClanBattlesAndPlayoffView({
                                 {board.defenderUsername || 'Slobodno mesto'}
                               </span>{' '}
                               <span className="font-mono-nums text-[#5C442E]">
-                                ({board.defenderPoints} pts
-                                {board.defenderTimeMs > 0
-                                  ? ` / ${(board.defenderTimeMs / 1000).toFixed(2)}s`
-                                  : ''}
-                                )
+                                {board.status === 'resolved'
+                                  ? `(${board.defenderPoints} pts${
+                                      board.defenderTimeMs > 0
+                                        ? ` / ${(board.defenderTimeMs / 1000).toFixed(2)}s`
+                                        : ''
+                                    })`
+                                  : board.status === 'defender_done'
+                                    ? '(Odigrano · skriveno)'
+                                    : '(Čeka se)'}
                               </span>
                             </div>
                           </div>

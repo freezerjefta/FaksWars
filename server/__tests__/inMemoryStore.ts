@@ -4,13 +4,13 @@ import {
   BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
-  DEFAULT_CREST_CONFIG,
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
   getBelgradeDateString,
   MAX_BOARDS_PER_PLAYER,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
+  sanitizeCrestConfig,
 } from '../../shared/noviSadData.ts';
 import type {
   AsocijacijaSetData,
@@ -30,6 +30,7 @@ import {
   computeBattleFinalSummary,
   getBattleEndsAtMs,
   getBattleLineupExpiresAtMs,
+  type PrivateBoardScoreDoc,
   resolveBoardOutcome,
 } from '../battleLogic.ts';
 import {
@@ -56,6 +57,7 @@ export class InMemoryServerStore implements ServerStore {
   faculties = new Map<string, FacultyFirestoreState>();
   battles = new Map<string, ClanBattleDoc>();
   boards = new Map<string, Map<number, BattleBoardDoc>>();
+  privateScores = new Map<string, Map<number, PrivateBoardScoreDoc>>();
   playoff: PlayoffTournamentDoc | null = null;
 
   // Game content cache backing
@@ -87,6 +89,7 @@ export class InMemoryServerStore implements ServerStore {
     this.faculties.clear();
     this.battles.clear();
     this.boards.clear();
+    this.privateScores.clear();
     this.playoff = null;
     this.cacheInvalidations = 0;
     this.seedDefaultFixtures();
@@ -168,7 +171,7 @@ export class InMemoryServerStore implements ServerStore {
         departmentName: dept.name,
         studyYear: user.studyYear,
         name: cleanName,
-        crestConfig: params.customCrestConfig ?? DEFAULT_CREST_CONFIG,
+        crestConfig: sanitizeCrestConfig(params.customCrestConfig),
         points: 0,
         wins: 0,
         losses: 0,
@@ -228,8 +231,9 @@ export class InMemoryServerStore implements ServerStore {
 
     for (const b of this.battles.values()) {
       if (b.facultyId !== challengerClan.facultyId) continue;
-      if (b.status === 'cancelled') continue;
       const bMs = b.createdAtMs ?? 0;
+      if (bMs < cooldownCutoff) continue;
+      if (b.status === 'cancelled') continue;
       const samePair =
         (b.challengerClanId === challengerClan.id && b.defenderClanId === defenderClan.id) ||
         (b.challengerClanId === defenderClan.id && b.defenderClanId === challengerClan.id);
@@ -302,10 +306,11 @@ export class InMemoryServerStore implements ServerStore {
     };
 
     const boardMap = new Map<number, BattleBoardDoc>();
+    const privateScoreMap = new Map<number, PrivateBoardScoreDoc>();
     const boardsList: BattleBoardDoc[] = generatedBoards.map((gb) => {
       const dSlot = defenderLineup[gb.boardNumber - 1];
-      let defenderPoints = 0;
-      let defenderTimeMs = 0;
+      let realDefenderPoints = 0;
+      let realDefenderTimeMs = 0;
       let boardStatus: BattleBoardDoc['status'] = 'pending';
       if (isRivalSim) {
         const sim = computeDeterministicRivalScore(
@@ -314,8 +319,8 @@ export class InMemoryServerStore implements ServerStore {
           gb.gameType,
           defenderClan.studyYear,
         );
-        defenderPoints = sim.points;
-        defenderTimeMs = sim.timeMs;
+        realDefenderPoints = sim.points;
+        realDefenderTimeMs = sim.timeMs;
         boardStatus = 'defender_done';
       }
       const doc: BattleBoardDoc = {
@@ -328,17 +333,25 @@ export class InMemoryServerStore implements ServerStore {
         defenderUsername: dSlot?.username ?? '',
         challengerPoints: 0,
         challengerTimeMs: 0,
-        defenderPoints,
-        defenderTimeMs,
+        defenderPoints: 0,
+        defenderTimeMs: 0,
         winnerSide: 'pending',
         status: boardStatus,
       };
       boardMap.set(gb.boardNumber, doc);
+      privateScoreMap.set(gb.boardNumber, {
+        boardNumber: gb.boardNumber,
+        challengerPoints: 0,
+        challengerTimeMs: 0,
+        defenderPoints: realDefenderPoints,
+        defenderTimeMs: realDefenderTimeMs,
+      });
       return doc;
     });
 
     this.battles.set(battleId, battle);
     this.boards.set(battleId, boardMap);
+    this.privateScores.set(battleId, privateScoreMap);
     return { battle: structuredClone(battle), boards: structuredClone(boardsList) };
   }
 
@@ -545,9 +558,10 @@ export class InMemoryServerStore implements ServerStore {
 
     const cClan = this.clans.get(battle.challengerClanId) ?? null;
     const dClan = this.clans.get(battle.defenderClanId) ?? null;
+    const privateScoreMap = this.privateScores.get(battleId);
 
     const resolvedBoards = boardsList.map((b) =>
-      resolveBoardOutcome(b, battle.isRivalSimulation),
+      resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap?.get(b.boardNumber)),
     );
     if (boardMap) {
       for (const rb of resolvedBoards) {
@@ -813,13 +827,36 @@ export class InMemoryServerStore implements ServerStore {
       throw new HttpError(409, 'Strana je već odigrala.');
     }
 
-    if (side === 'challenger') {
-      board.challengerPoints = session.finalPoints;
-      board.challengerTimeMs = session.finalTimeMs;
-    } else {
-      board.defenderPoints = session.finalPoints;
-      board.defenderTimeMs = session.finalTimeMs;
+    let privateScoreMap = this.privateScores.get(battleId);
+    if (!privateScoreMap) {
+      privateScoreMap = new Map();
+      this.privateScores.set(battleId, privateScoreMap);
     }
+    const existingPrivate = privateScoreMap.get(boardNumber);
+    const realChallengerPts =
+      side === 'challenger'
+        ? session.finalPoints
+        : (existingPrivate?.challengerPoints ?? board.challengerPoints);
+    const realChallengerTime =
+      side === 'challenger'
+        ? session.finalTimeMs
+        : (existingPrivate?.challengerTimeMs ?? board.challengerTimeMs);
+    const realDefenderPts =
+      side === 'defender'
+        ? session.finalPoints
+        : (existingPrivate?.defenderPoints ?? board.defenderPoints);
+    const realDefenderTime =
+      side === 'defender'
+        ? session.finalTimeMs
+        : (existingPrivate?.defenderTimeMs ?? board.defenderTimeMs);
+
+    privateScoreMap.set(boardNumber, {
+      boardNumber,
+      challengerPoints: realChallengerPts,
+      challengerTimeMs: realChallengerTime,
+      defenderPoints: realDefenderPts,
+      defenderTimeMs: realDefenderTime,
+    });
 
     const bothDone =
       (side === 'challenger' && (board.status === 'defender_done' || battle.isRivalSimulation)) ||
@@ -831,11 +868,20 @@ export class InMemoryServerStore implements ServerStore {
         : 'defender_done';
 
     if (bothDone) {
-      if (board.challengerPoints > board.defenderPoints) board.winnerSide = 'challenger';
-      else if (board.defenderPoints > board.challengerPoints) board.winnerSide = 'defender';
-      else if (board.challengerTimeMs < board.defenderTimeMs) board.winnerSide = 'challenger';
-      else if (board.defenderTimeMs < board.challengerTimeMs) board.winnerSide = 'defender';
+      board.challengerPoints = realChallengerPts;
+      board.challengerTimeMs = realChallengerTime;
+      board.defenderPoints = realDefenderPts;
+      board.defenderTimeMs = realDefenderTime;
+      if (realChallengerPts > realDefenderPts) board.winnerSide = 'challenger';
+      else if (realDefenderPts > realChallengerPts) board.winnerSide = 'defender';
+      else if (realChallengerTime < realDefenderTime) board.winnerSide = 'challenger';
+      else if (realDefenderTime < realChallengerTime) board.winnerSide = 'defender';
       else board.winnerSide = 'draw';
+    } else {
+      board.challengerPoints = 0;
+      board.challengerTimeMs = 0;
+      board.defenderPoints = 0;
+      board.defenderTimeMs = 0;
     }
 
     const boardMap = this.boards.get(battleId)!;
@@ -852,11 +898,17 @@ export class InMemoryServerStore implements ServerStore {
     const allBoardsPlayed =
       allBoards.length === 5 && allBoards.every((b) => b.status === 'resolved');
     if ((cScore >= 3 || dScore >= 3 || allBoardsPlayed) && !battle.finalizedAt) {
+      const resolvedBoards = allBoards.map((b) =>
+        resolveBoardOutcome(b, battle.isRivalSimulation, privateScoreMap.get(b.boardNumber)),
+      );
+      for (const rb of resolvedBoards) {
+        boardMap.set(rb.boardNumber, rb);
+      }
       const winClan = this.clans.get(battle.challengerClanId);
       const loseClan = this.clans.get(battle.defenderClanId);
       const summary = computeBattleFinalSummary(
         battle,
-        allBoards,
+        resolvedBoards,
         winClan?.studyYear ?? battle.challengerYear,
         loseClan?.studyYear ?? battle.defenderYear,
       );
