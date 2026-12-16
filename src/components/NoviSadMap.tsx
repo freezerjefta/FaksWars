@@ -221,8 +221,11 @@ export function NoviSadMap({
     return list[0];
   };
 
+  const getFacultyState = (facultyId: string): FacultyFirestoreState | undefined =>
+    facultyStates.find((f) => f.id === facultyId);
+
   const hasFacultyCrown = (facultyId: string): boolean => {
-    const st = facultyStates.find((f) => f.id === facultyId);
+    const st = getFacultyState(facultyId);
     if (!st?.currentCrownUntil) return false;
     return new Date(st.currentCrownUntil).getTime() > Date.now();
   };
@@ -231,6 +234,8 @@ export function NoviSadMap({
     .filter((c) => c.facultyId === selectedFaculty.id)
     .sort((a, b) => b.points - a.points);
 
+  const selectedFacultyState = getFacultyState(selectedFaculty.id);
+  const selectedFacultyCrowned = hasFacultyCrown(selectedFaculty.id);
   const isUserFaculty = userProfile?.facultyId === selectedFaculty.id;
 
   return (
@@ -519,8 +524,13 @@ export function NoviSadMap({
 
             {/* Interactive Parchment Pins */}
             {NOVI_SAD_FACULTIES.map((fac) => {
-              const topClan = getTopClanForFaculty(fac.id);
+              const facState = getFacultyState(fac.id);
               const crowned = hasFacultyCrown(fac.id);
+              const crownedClan =
+                crowned && facState?.topClanId
+                  ? clans.find((c) => c.id === facState.topClanId)
+                  : undefined;
+              const topClan = crownedClan ?? getTopClanForFaculty(fac.id);
               const isSelected = fac.id === selectedFaculty.id;
 
               return (
@@ -532,6 +542,11 @@ export function NoviSadMap({
                     left: `${fac.mapX}px`,
                     top: `${fac.mapY}px`,
                   }}
+                  title={
+                    crowned && facState?.topClanName
+                      ? `${fac.name} · Šampion Playoff-a: ${facState.topClanName}`
+                      : fac.name
+                  }
                   className={`absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center focus:outline-none transition-transform duration-150 ${
                     isSelected ? 'z-30 scale-110' : 'z-20 hover:scale-105'
                   }`}
@@ -567,6 +582,11 @@ export function NoviSadMap({
                   >
                     {fac.shortName}
                   </span>
+                  {crowned && facState?.topClanName && (
+                    <span className="mt-0.5 px-1.5 py-0.5 rounded bg-[#FBF3DC]/95 border border-[#B47B2B] text-[10px] font-bold text-[#7A4A0B] whitespace-nowrap max-w-[130px] truncate shadow-xs">
+                      {facState.topClanName}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -587,10 +607,17 @@ export function NoviSadMap({
                 {selectedFaculty.name}
               </h2>
             </div>
-            {hasFacultyCrown(selectedFaculty.id) && (
-              <div className="flex items-center gap-1 text-xs font-bold text-[#9C6112] shrink-0">
-                <Crown className="w-4 h-4 fill-[#D99B26]" />
-                <span>Šampion</span>
+            {selectedFacultyCrowned && (
+              <div className="flex flex-col items-end gap-0.5 text-xs font-bold text-[#9C6112] shrink-0 text-right">
+                <span className="inline-flex items-center gap-1">
+                  <Crown className="w-4 h-4 fill-[#D99B26]" />
+                  Šampion
+                </span>
+                {selectedFacultyState?.topClanName && (
+                  <span className="text-[11px] font-semibold text-[#7A4A0B] max-w-[140px] truncate">
+                    {selectedFacultyState.topClanName}
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -598,7 +625,7 @@ export function NoviSadMap({
           <div className="flex items-center justify-between text-xs text-[#6A5037] border-y border-[#CEB792] py-2.5">
             <span>Interni poredak fakulteta</span>
             <span className="font-mono-nums text-[#3D2B1B] font-semibold">
-              {facultyClans.length} klanova · #1 ide u Playoff
+              {facultyClans.length} klanova · #1 (min 5 čl.) ide u Playoff
             </span>
           </div>
 
@@ -614,6 +641,8 @@ export function NoviSadMap({
               {facultyClans.map((clan, idx) => {
                 const isMyClan = userProfile?.clanId === clan.id;
                 const canChallenge = isUserFaculty && !isMyClan;
+                const isCrownWinner =
+                  selectedFacultyCrowned && selectedFacultyState?.topClanId === clan.id;
 
                 return (
                   <div
@@ -643,8 +672,11 @@ export function NoviSadMap({
                             <span className="font-semibold text-sm text-[#2A1D12] group-hover:text-[#9E2A2B] transition-colors truncate">
                               {clan.name}
                             </span>
-                            {idx === 0 && (
-                              <Crown className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0" />
+                            {isCrownWinner && (
+                              <Crown
+                                className="w-3.5 h-3.5 text-[#B47B2B] fill-[#D99B26] shrink-0"
+                                aria-label="Pobednik prošlonedeljnog Playoff-a"
+                              />
                             )}
                           </div>
                           <p className="text-[11px] text-[#5C442E] truncate">

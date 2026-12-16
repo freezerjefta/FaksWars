@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -6,7 +6,7 @@ import {
   Crown,
   Paintbrush,
   Play,
-  Shield,
+  RefreshCw,
   Swords,
   Timer,
   Trophy,
@@ -18,21 +18,25 @@ import {
   BATTLE_ENDING_WARNING_MS,
   BATTLE_MIN_START_REMAINING_MS,
   calculateBattlePoints,
+  DEFAULT_CREST_CONFIG,
   formatClanSubtitle,
+  getPlayoffRoundWindowLabel,
   MAX_BOARDS_PER_PLAYER,
   MINI_GAME_META,
   NOVI_SAD_FACULTIES,
+  PLAYOFF_PRIZES,
   STUDY_YEAR_LABELS,
 } from '../../shared/noviSadData';
 import type {
   BattleBoardDoc,
   ClanBattleDoc,
   ClanDoc,
+  CrestConfig,
+  PlayoffMatchEntry,
   PlayoffTournamentDoc,
   UserProfilePublic,
 } from '../../shared/types';
 import {
-  advancePlayoffRound,
   claimBattleBoard,
   createClanBattleChallenge,
   finalizeBattle,
@@ -54,17 +58,22 @@ interface Props {
   onClearPreselected: () => void;
   onOpenCrestBuilder: () => void;
   onInspectClan: (clanOrId: ClanDoc | string) => void;
+  onSyncPlayoff: () => Promise<PlayoffTournamentDoc>;
   onRefreshAll: () => Promise<void>;
   onRefreshProfile: () => Promise<void>;
 }
 
 function formatCountdown(ms: number): string {
   const clamped = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(clamped / 3600);
+  const days = Math.floor(clamped / 86400);
+  const hours = Math.floor((clamped % 86400) / 3600);
   const mins = Math.floor((clamped % 3600) / 60);
   const secs = clamped % 60;
   const mm = String(mins).padStart(2, '0');
   const ss = String(secs).padStart(2, '0');
+  if (days > 0) {
+    return `${days}d ${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
   if (hours > 0) {
     return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
   }
@@ -96,6 +105,92 @@ function getBattleStatusLabel(b: ClanBattleDoc): string {
   }
 }
 
+function getNextPlayoffCountdownTarget(
+  playoff: PlayoffTournamentDoc,
+  nowMs: number,
+): { label: string; targetMs: number } | null {
+  const parseIso = (iso?: string): number => {
+    if (!iso) return 0;
+    const t = new Date(iso).getTime();
+    return Number.isFinite(t) ? t : 0;
+  };
+
+  if (playoff.status === 'upcoming') {
+    const lockMs = parseIso(playoff.lockAt);
+    if (lockMs > 0) {
+      return { label: 'Zaključavanje učesnika (petak 20:00)', targetMs: lockMs };
+    }
+  }
+
+  if (playoff.status === 'not_held' || playoff.status === 'completed') {
+    const nextLockMs = parseIso(playoff.nextLockAt);
+    if (nextLockMs > 0) {
+      return { label: 'Sledeći ciklus (petak 20:00)', targetMs: nextLockMs };
+    }
+    return null;
+  }
+
+  const liveMatchEnds = playoff.matches
+    .filter((m) => m.status === 'live' && m.endsAt)
+    .map((m) => parseIso(m.endsAt))
+    .filter((t) => t > nowMs)
+    .sort((a, b) => a - b);
+
+  if (liveMatchEnds[0]) {
+    return { label: 'Do kraja runde u toku', targetMs: liveMatchEnds[0] };
+  }
+
+  const qfMs = parseIso(playoff.qfAt);
+  if (qfMs > nowMs) {
+    return { label: 'Četvrtfinale počinje (subota 18:00)', targetMs: qfMs };
+  }
+  const sfMs = parseIso(playoff.sfAt);
+  if (sfMs > nowMs) {
+    return { label: 'Polufinale počinje (subota 19:00)', targetMs: sfMs };
+  }
+  const finalMs = parseIso(playoff.finalAt);
+  if (finalMs > nowMs) {
+    return { label: 'Veliko Finale počinje (subota 20:00)', targetMs: finalMs };
+  }
+
+  return null;
+}
+
+function getPlayoffMatchStatusLabel(m: PlayoffMatchEntry, nowMs: number): {
+  label: string;
+  toneClass: string;
+  countdownMs?: number;
+} {
+  if (m.bye) {
+    return { label: 'Slobodan prolaz', toneClass: 'text-[#7A4A0B] font-bold' };
+  }
+  if (m.forfeit) {
+    return { label: 'Forfeit', toneClass: 'text-[#9E2A2B] font-bold' };
+  }
+  if (m.status === 'completed') {
+    return { label: 'Završeno', toneClass: 'text-[#285E3A] font-bold' };
+  }
+  if (m.status === 'live') {
+    const endMs = m.endsAt ? new Date(m.endsAt).getTime() : 0;
+    const left = endMs > 0 ? Math.max(0, endMs - nowMs) : 0;
+    return {
+      label: 'Uživo',
+      toneClass: 'text-[#285E3A] font-bold',
+      countdownMs: left,
+    };
+  }
+  if (m.status === 'lineup') {
+    const startMs = m.scheduledStartAt ? new Date(m.scheduledStartAt).getTime() : 0;
+    const left = startMs > 0 ? Math.max(0, startMs - nowMs) : 0;
+    return {
+      label: 'Biranje tabli',
+      toneClass: 'text-[#9C6112] font-bold',
+      countdownMs: left,
+    };
+  }
+  return { label: 'Čeka par', toneClass: 'text-[#6A5037]' };
+}
+
 export function ClanBattlesAndPlayoffView({
   profile,
   myClan,
@@ -106,6 +201,7 @@ export function ClanBattlesAndPlayoffView({
   onClearPreselected,
   onOpenCrestBuilder,
   onInspectClan,
+  onSyncPlayoff,
   onRefreshAll,
   onRefreshProfile,
 }: Props) {
@@ -126,10 +222,12 @@ export function ClanBattlesAndPlayoffView({
     battle: ClanBattleDoc;
     board: BattleBoardDoc;
   } | null>(null);
-  const [advancingPlayoff, setAdvancingPlayoff] = useState(false);
+  const [syncingPlayoff, setSyncingPlayoff] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [opponentNotice, setOpponentNotice] = useState<string>('');
   const [highlightedBoard, setHighlightedBoard] = useState<number | null>(null);
+
+  const playoffBoundarySyncKeyRef = useRef<string>('');
 
   const finalizeRequestedKeyRef = useRef<string>('');
   const prevBoardsSnapshotRef = useRef<{
@@ -251,10 +349,12 @@ export function ClanBattlesAndPlayoffView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBattleId, myClan.id]);
 
-  // 1-second countdown ticker while selected battle is in lineup or active phase
+  // 1-second countdown ticker while selected battle is in lineup/active OR playoff tab is open
   const battlePhase = activeBattle?.status;
   useEffect(() => {
-    if (battlePhase !== 'lineup' && battlePhase !== 'active') {
+    const needsBattleTick = battlePhase === 'lineup' || battlePhase === 'active';
+    const needsPlayoffTick = subTab === 'playoff';
+    if (!needsBattleTick && !needsPlayoffTick) {
       return;
     }
     setNowMs(Date.now());
@@ -264,9 +364,53 @@ export function ClanBattlesAndPlayoffView({
     return () => {
       window.clearInterval(interval);
     };
-  }, [selectedBattleId, battlePhase]);
+  }, [selectedBattleId, battlePhase, subTab]);
 
-  // Auto-finalize on client when timer + 5s battle-end grace reaches 0
+  // Lazy server sync when opening Playoff tab
+  const handleSyncPlayoff = useCallback(async () => {
+    setSyncingPlayoff(true);
+    setPlayoffError('');
+    try {
+      await onSyncPlayoff();
+    } catch (err) {
+      setPlayoffError(
+        err instanceof Error ? err.message : 'Greška pri sinhronizaciji Playoff turnira.',
+      );
+    } finally {
+      setSyncingPlayoff(false);
+    }
+  }, [onSyncPlayoff]);
+
+  useEffect(() => {
+    if (subTab === 'playoff') {
+      void handleSyncPlayoff();
+    }
+  }, [subTab, handleSyncPlayoff]);
+
+  // Auto-sync when a Playoff round countdown reaches 0 while viewing Playoff tab
+  useEffect(() => {
+    if (subTab !== 'playoff' || !playoff) return;
+    const dueTimestamps = [
+      playoff.lockAt ? new Date(playoff.lockAt).getTime() : 0,
+      playoff.qfAt ? new Date(playoff.qfAt).getTime() : 0,
+      playoff.sfAt ? new Date(playoff.sfAt).getTime() : 0,
+      playoff.finalAt ? new Date(playoff.finalAt).getTime() : 0,
+      ...playoff.matches
+        .filter((m) => m.status === 'live' && m.endsAt)
+        .map((m) => new Date(m.endsAt!).getTime() + BATTLE_END_GRACE_MS),
+    ].filter((t) => t > 0 && nowMs >= t);
+
+    if (dueTimestamps.length === 0) return;
+    const boundaryKey = `${playoff.id}:${playoff.status}:${Math.max(...dueTimestamps)}`;
+    if (playoffBoundarySyncKeyRef.current === boundaryKey) return;
+    playoffBoundarySyncKeyRef.current = boundaryKey;
+
+    onSyncPlayoff().catch(() => {
+      // Ignore transient error; user can also refresh manually
+    });
+  }, [subTab, playoff, nowMs, onSyncPlayoff]);
+
+  // Auto-finalize / sync on client when timer + 5s battle-end grace reaches 0
   useEffect(() => {
     if (!activeBattle) return;
     if (activeBattle.status !== 'lineup' && activeBattle.status !== 'active') return;
@@ -279,15 +423,26 @@ export function ClanBattlesAndPlayoffView({
     if (finalizeRequestedKeyRef.current === reqKey) return;
     finalizeRequestedKeyRef.current = reqKey;
 
+    if (activeBattle.isPlayoff) {
+      onSyncPlayoff().catch(() => {
+        // Ignore if already advanced
+      });
+      return;
+    }
+
     finalizeBattle(activeBattle.id)
       .then((res) => {
         if (res.battle) setLiveBattle(res.battle);
         if (res.boards?.length) setBoards(res.boards);
+        if (res.finalized) {
+          void onRefreshAll();
+          void onRefreshProfile();
+        }
       })
       .catch(() => {
         // Server rejects or ignores if clock skew / already finalized
       });
-  }, [activeBattle, nowMs]);
+  }, [activeBattle, nowMs, onSyncPlayoff, onRefreshAll, onRefreshProfile]);
 
   const isCaptain = myClan.captainId === profile.uid;
   const chosenDefender = sameFacultyRivals.find((c) => c.id === defenderClanId);
@@ -345,23 +500,20 @@ export function ClanBattlesAndPlayoffView({
       boardNumber: board.boardNumber,
       sessionId: res.sessionId,
     });
+    if (battle.isPlayoff) {
+      await onSyncPlayoff().catch(() => undefined);
+    }
     await onRefreshProfile();
   }
 
-  async function handleAdvancePlayoff() {
-    if (!playoff) return;
-    setAdvancingPlayoff(true);
-    setPlayoffError('');
-    try {
-      await advancePlayoffRound();
-      await onRefreshAll();
-    } catch (err) {
-      setPlayoffError(
-        err instanceof Error ? err.message : 'Greška pri odigravanju Playoff runde.',
-      );
-    } finally {
-      setAdvancingPlayoff(false);
-    }
+  function resolveClanCrest(clanId: string, matchCrest?: CrestConfig): CrestConfig {
+    return matchCrest ?? allClans.find((c) => c.id === clanId)?.crestConfig ?? DEFAULT_CREST_CONFIG;
+  }
+
+  function enterPlayoffBattle(battleId: string) {
+    setBattleError('');
+    setSelectedBattleId(battleId);
+    setSubTab('battles');
   }
 
   const myFaculty = NOVI_SAD_FACULTIES.find((f) => f.id === myClan.facultyId);
@@ -553,6 +705,54 @@ export function ClanBattlesAndPlayoffView({
               )}
             </div>
 
+            {/* My Active Playoff Matches Shortcut */}
+            {playoff &&
+              playoff.matches.some(
+                (m) => (m.clanAId === myClan.id || m.clanBId === myClan.id) && m.battleId && !m.bye,
+              ) && (
+                <div className="bg-[#F5ECD9] border border-[#B47B2B] rounded-2xl p-4 space-y-2.5 shadow-[0_4px_14px_rgba(42,29,18,0.07)]">
+                  <h3 className="text-xs font-bold text-[#7A4A0B] flex items-center gap-1.5">
+                    <Crown className="w-3.5 h-3.5 fill-[#D99B26] text-[#9C6112]" />
+                    Playoff Mečevi Tvog Klana
+                  </h3>
+                  <div className="space-y-2">
+                    {playoff.matches
+                      .filter(
+                        (m) =>
+                          (m.clanAId === myClan.id || m.clanBId === myClan.id) &&
+                          m.battleId &&
+                          !m.bye,
+                      )
+                      .map((m) => {
+                        const info = getPlayoffMatchStatusLabel(m, nowMs);
+                        const isSelected = activeBattle?.id === m.battleId;
+                        return (
+                          <button
+                            key={m.matchId}
+                            type="button"
+                            onClick={() => enterPlayoffBattle(m.battleId!)}
+                            className={`w-full text-left p-3 rounded-xl border transition-colors ${
+                              isSelected
+                                ? 'bg-[#B47B2B]/18 border-[#9E2A2B]'
+                                : 'bg-[#EAD9BC] border-[#C7AE88] hover:border-[#9E2A2B]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-[11px] mb-1">
+                              <span className="font-bold text-[#7A4A0B]">
+                                {m.slotLabel} · {m.windowLabel}
+                              </span>
+                              <span className={info.toneClass}>{info.label}</span>
+                            </div>
+                            <div className="text-xs font-semibold text-[#2A1D12] truncate">
+                              {m.clanAName} vs {m.clanBName}
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
             {/* Active & Past Faculty Battles (Live via onSnapshot) */}
             <div className="bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-5 space-y-3 shadow-[0_4px_14px_rgba(42,29,18,0.07)]">
               <h3 className="text-sm font-bold text-[#2A1D12]">
@@ -619,9 +819,25 @@ export function ClanBattlesAndPlayoffView({
                 <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#D5C09D] pb-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[#9E2A2B] font-semibold">
-                      <span>5v5 Best-of-5</span>
+                      {activeBattle.isPlayoff ? (
+                        <span className="inline-flex items-center gap-1 text-[#7A4A0B]">
+                          <Crown className="w-3.5 h-3.5 fill-[#D99B26]" />
+                          Playoff {activeBattle.round ? `· ${getPlayoffRoundWindowLabel(activeBattle.round)}` : ''}
+                        </span>
+                      ) : (
+                        <span>5v5 Best-of-5</span>
+                      )}
                       <span>·</span>
                       <span>{getBattleStatusLabel(activeBattle)}</span>
+                      {activeBattle.isPlayoff && (
+                        <button
+                          type="button"
+                          onClick={() => setSubTab('playoff')}
+                          className="ml-auto text-[11px] underline text-[#7A4A0B] hover:text-[#9E2A2B]"
+                        >
+                          Nazad na bracket
+                        </button>
+                      )}
                     </div>
                     <h3 className="text-xl font-bold text-[#2A1D12] mt-1 flex flex-wrap items-center gap-1.5">
                       <button
@@ -657,7 +873,11 @@ export function ClanBattlesAndPlayoffView({
                       >
                         <Timer className="w-3.5 h-3.5 text-[#9E2A2B]" />
                         <span>
-                          {activeBattle.status === 'lineup' ? 'Biranje: ' : 'Preostalo: '}
+                          {activeBattle.status === 'lineup'
+                            ? activeBattle.isPlayoff
+                              ? 'Do početka runde: '
+                              : 'Biranje: '
+                            : 'Preostalo: '}
                           {formatCountdown(remainingMs)}
                         </span>
                       </div>
@@ -684,8 +904,11 @@ export function ClanBattlesAndPlayoffView({
                       </span>
                     </div>
                     <p className="text-xs text-[#5C442E]">
-                      Bitka od 30 minuta automatski počinje čim svih 5 tabli budu zauzete na obe strane
-                      {activeBattle.isRivalSimulation ? ' (bot rival je već postavljen).' : '.'} Ako se postave ne popune za 2 sata, bitka se otkazuje bez bodova.
+                      {activeBattle.isPlayoff
+                        ? 'Playoff meč — biranje tabli je otvoreno do zakazanog početka runde. Bitka od 30 minuta kreće tačno na vreme (ako neka strana nema svih 5 tabli, pobedu dobija protivnik službenim rezultatom).'
+                        : `Bitka od 30 minuta automatski počinje čim svih 5 tabli budu zauzete na obe strane${
+                            activeBattle.isRivalSimulation ? ' (bot rival je već postavljen).' : '.'
+                          } Ako se postave ne popune za 2 sata, bitka se otkazuje bez bodova.`}
                     </p>
                   </div>
                 )}
@@ -700,7 +923,17 @@ export function ClanBattlesAndPlayoffView({
                           ? activeBattle.challengerClanName
                           : activeBattle.defenderClanName}
                       </div>
-                      {typeof activeBattle.challengerTotalPoints === 'number' && (
+                      {activeBattle.forfeitReason && (
+                        <div className="text-xs text-[#7F1D1D] font-medium">
+                          {activeBattle.forfeitReason}
+                        </div>
+                      )}
+                      {activeBattle.tiebreakReason && (
+                        <div className="text-xs text-[#7A4A0B] font-medium">
+                          {activeBattle.tiebreakReason}
+                        </div>
+                      )}
+                      {!activeBattle.forfeit && typeof activeBattle.challengerTotalPoints === 'number' && (
                         <div className="text-xs text-[#4F3B27] font-mono-nums">
                           Ukupno poena: {activeBattle.challengerTotalPoints} :{' '}
                           {activeBattle.defenderTotalPoints ?? 0}
@@ -708,7 +941,9 @@ export function ClanBattlesAndPlayoffView({
                       )}
                     </div>
                     <div className="text-sm font-mono-nums font-bold text-[#285E3A]">
-                      +{activeBattle.pointsAwarded} pts
+                      {activeBattle.isPlayoff && activeBattle.pointsAwarded === 0
+                        ? 'Playoff prolaz'
+                        : `+${activeBattle.pointsAwarded} pts`}
                     </div>
                   </div>
                 )}
@@ -969,124 +1204,272 @@ export function ClanBattlesAndPlayoffView({
         </div>
       )}
 
-      {subTab === 'playoff' && playoff && (
+      {subTab === 'playoff' && (
         <div className="bg-[#F5ECD9] border border-[#B99C72] rounded-2xl p-6 space-y-6 shadow-[0_4px_16px_rgba(42,29,18,0.08)]">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#D5C09D] pb-4">
-            <div>
-              <div className="text-xs text-[#9C6112] font-semibold flex items-center gap-1.5">
-                <Crown className="w-4 h-4 fill-[#D99B26]" />
-                Svake subote · Playoff #1 klanova fakulteta
-              </div>
-              <h3 className="text-2xl font-bold text-[#2A1D12] mt-1">{playoff.weekLabel}</h3>
-              <p className="text-xs text-[#5C442E]">
-                Četvrtfinale (12:00–14:30) → Polufinale (15:30–18:00) → Finale (19:30–22:00)
-              </p>
-            </div>
-
-            {playoff.status === 'completed' ? (
-              <div className="px-4 py-2.5 rounded-xl bg-[#B47B2B]/16 border border-[#B47B2B] text-[#7A4A0B] text-sm font-bold flex items-center gap-2">
-                <Trophy className="w-4 h-4 text-[#B47B2B]" />
-                Šampion Novog Sada: {playoff.championClanName}
-              </div>
-            ) : (
+          {!playoff ? (
+            <div className="py-12 text-center space-y-3">
+              <p className="text-sm text-[#5C442E]">Učitavanje Playoff turnira...</p>
               <button
                 type="button"
-                disabled={advancingPlayoff}
-                onClick={handleAdvancePlayoff}
-                className="px-5 py-2.5 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] font-semibold text-xs transition-colors disabled:opacity-50"
+                disabled={syncingPlayoff}
+                onClick={handleSyncPlayoff}
+                className="px-4 py-2 rounded-xl bg-[#9E2A2B] text-[#FAF3E6] text-xs font-semibold disabled:opacity-50"
               >
-                {advancingPlayoff ? 'Odigravanje runde...' : 'Odigraj Sledeću Playoff Rundu'}
+                {syncingPlayoff ? 'Osvežavanje...' : 'Učitaj Playoff'}
               </button>
-            )}
-          </div>
-
-          {playoffError && (
-            <p className="text-xs text-[#9E2A2B] font-medium bg-[#FBF3E4] border border-[#9E2A2B]/40 rounded-xl px-4 py-2.5">
-              {playoffError}
-            </p>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-            {(['quarterfinal', 'semifinal', 'final'] as const).map((roundKey) => {
-              const roundMatches = playoff.matches.filter((m) => m.round === roundKey);
-              const title =
-                roundKey === 'quarterfinal'
-                  ? 'Četvrtfinale (12:00–14:30)'
-                  : roundKey === 'semifinal'
-                    ? 'Polufinale (15:30–18:00)'
-                    : 'Veliko Finale (19:30–22:00)';
-              return (
-                <div key={roundKey} className="space-y-3">
-                  <div className="text-xs font-bold text-[#4F3B27]">{title}</div>
-                  {roundMatches.map((m) => (
-                    <div
-                      key={m.matchId}
-                      className="p-4 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] space-y-2"
-                    >
-                      <div className="flex items-center justify-between text-[11px] text-[#6A5037]">
-                        <span>{m.slotLabel}</span>
-                        <span>
-                          {m.status === 'completed'
-                            ? 'Završeno'
-                            : m.status === 'live'
-                              ? 'U toku'
-                              : 'Zakazano'}
-                        </span>
-                      </div>
-                      <div
-                        className={`flex items-center justify-between text-sm ${
-                          m.winnerClanId && m.winnerClanId === m.clanAId
-                            ? 'text-[#9E2A2B] font-bold'
-                            : 'text-[#2A1D12]'
-                        }`}
-                      >
-                        {m.clanAId && !m.clanAId.startsWith('seed_') ? (
-                          <button
-                            type="button"
-                            onClick={() => onInspectClan(m.clanAId)}
-                            className="truncate flex items-center gap-1.5 hover:underline text-left"
-                          >
-                            <Shield className="w-3.5 h-3.5 shrink-0" />
-                            {m.clanAName} {m.clanAFaculty ? `(${m.clanAFaculty})` : ''}
-                          </button>
-                        ) : (
-                          <span className="truncate flex items-center gap-1.5">
-                            <Shield className="w-3.5 h-3.5 shrink-0" />
-                            {m.clanAName} {m.clanAFaculty ? `(${m.clanAFaculty})` : ''}
-                          </span>
-                        )}
-                        <span className="font-mono-nums font-bold">{m.scoreA}</span>
-                      </div>
-                      <div
-                        className={`flex items-center justify-between text-sm ${
-                          m.winnerClanId && m.winnerClanId === m.clanBId
-                            ? 'text-[#9E2A2B] font-bold'
-                            : 'text-[#2A1D12]'
-                        }`}
-                      >
-                        {m.clanBId && !m.clanBId.startsWith('seed_') ? (
-                          <button
-                            type="button"
-                            onClick={() => onInspectClan(m.clanBId)}
-                            className="truncate flex items-center gap-1.5 hover:underline text-left"
-                          >
-                            <Shield className="w-3.5 h-3.5 shrink-0" />
-                            {m.clanBName} {m.clanBFaculty ? `(${m.clanBFaculty})` : ''}
-                          </button>
-                        ) : (
-                          <span className="truncate flex items-center gap-1.5">
-                            <Shield className="w-3.5 h-3.5 shrink-0" />
-                            {m.clanBName} {m.clanBFaculty ? `(${m.clanBFaculty})` : ''}
-                          </span>
-                        )}
-                        <span className="font-mono-nums font-bold">{m.scoreB}</span>
-                      </div>
-                    </div>
-                  ))}
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#D5C09D] pb-4">
+                <div>
+                  <div className="text-xs text-[#9C6112] font-semibold flex items-center gap-1.5">
+                    <Crown className="w-4 h-4 fill-[#D99B26]" />
+                    Nedeljni turnir · Zaključavanje petak 20:00 (min 5 članova po klanu)
+                  </div>
+                  <h3 className="text-2xl font-bold text-[#2A1D12] mt-1">{playoff.weekLabel}</h3>
+                  <p className="text-xs text-[#5C442E]">
+                    Četvrtfinale (subota 18:00) → Polufinale (subota 19:00) → Finale (subota 20:00) · Nagrade: +{PLAYOFF_PRIZES.winner} / +{PLAYOFF_PRIZES.runnerUp} / +{PLAYOFF_PRIZES.semifinalist} pts
+                  </p>
                 </div>
-              );
-            })}
-          </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {(() => {
+                    const nextTarget = getNextPlayoffCountdownTarget(playoff, nowMs);
+                    if (!nextTarget) return null;
+                    return (
+                      <div className="px-3.5 py-2 rounded-xl bg-[#EAD9BC] border border-[#B99C72] text-right">
+                        <div className="text-[11px] text-[#5C442E] font-medium">
+                          {nextTarget.label}
+                        </div>
+                        <div className="text-sm font-mono-nums font-bold text-[#9E2A2B] inline-flex items-center gap-1.5">
+                          <Timer className="w-3.5 h-3.5" />
+                          {formatCountdown(nextTarget.targetMs - nowMs)}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  <button
+                    type="button"
+                    disabled={syncingPlayoff}
+                    onClick={handleSyncPlayoff}
+                    className="px-3.5 py-2 rounded-xl bg-[#EAD9BC] border border-[#B99C72] hover:border-[#9E2A2B] text-[#2A1D12] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingPlayoff ? 'animate-spin' : ''}`} />
+                    {syncingPlayoff ? 'Sinhronizacija...' : 'Osveži'}
+                  </button>
+                </div>
+              </div>
+
+              {playoff.status === 'completed' && playoff.championClanName && (
+                <div className="p-4 rounded-xl bg-[#B47B2B]/16 border border-[#B47B2B] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <ClanCrestSvg
+                      config={resolveClanCrest(playoff.championClanId, playoff.championCrest)}
+                      size={44}
+                    />
+                    <div>
+                      <div className="text-xs font-bold text-[#9C6112] flex items-center gap-1.5">
+                        <Trophy className="w-4 h-4 text-[#B47B2B]" />
+                        Šampion Novog Sada (+{PLAYOFF_PRIZES.winner} pts & Kruna na mapi)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onInspectClan(playoff.championClanId)}
+                        className="text-lg font-bold text-[#2A1D12] hover:text-[#9E2A2B] hover:underline text-left"
+                      >
+                        {playoff.championClanName}
+                      </button>
+                    </div>
+                  </div>
+                  {playoff.runnerUpClanName && (
+                    <div className="text-xs text-[#4F3B27]">
+                      Finalista (+{PLAYOFF_PRIZES.runnerUp} pts):{' '}
+                      <span className="font-semibold text-[#2A1D12]">
+                        {playoff.runnerUpClanName}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {playoff.status === 'not_held' && (
+                <div className="p-4 rounded-xl bg-[#FBF3E4] border border-[#9E2A2B]/40 text-xs text-[#7F1D1D] space-y-1">
+                  <div className="font-bold">Turnir se ne održava ove nedelje</div>
+                  <p>{playoff.notHeldReason || 'Nema dovoljno kvalifikovanih klanova (min 2 klana sa bar 5 članova).'}</p>
+                </div>
+              )}
+
+              {playoff.status === 'upcoming' && (
+                <div className="p-4 rounded-xl bg-[#EAD9BC] border border-[#B99C72] text-xs text-[#4F3B27]">
+                  Učesnici se zaključavaju u petak u 20:00 (po 1 najbolje rangirani klan sa bar 5 članova sa svakog fakulteta, najviše 8 klanova po poenima).
+                </div>
+              )}
+
+              {playoffError && (
+                <p className="text-xs text-[#9E2A2B] font-medium bg-[#FBF3E4] border border-[#9E2A2B]/40 rounded-xl px-4 py-2.5">
+                  {playoffError}
+                </p>
+              )}
+
+              {playoff.matches.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                  {(['quarterfinal', 'semifinal', 'final'] as const).map((roundKey) => {
+                    const roundMatches = playoff.matches.filter((m) => m.round === roundKey);
+                    const title =
+                      roundKey === 'quarterfinal'
+                        ? 'Četvrtfinale · Subota 18:00'
+                        : roundKey === 'semifinal'
+                          ? 'Polufinale · Subota 19:00'
+                          : 'Veliko Finale · Subota 20:00';
+
+                    return (
+                      <div key={roundKey} className="space-y-3">
+                        <div className="text-xs font-bold text-[#4F3B27]">{title}</div>
+                        {roundMatches.map((m) => {
+                          const statusInfo = getPlayoffMatchStatusLabel(m, nowMs);
+                          const isMyMatch =
+                            (Boolean(m.clanAId) && m.clanAId === myClan.id) ||
+                            (Boolean(m.clanBId) && m.clanBId === myClan.id);
+                          const canInspectA = Boolean(m.clanAId) && !m.clanAId.startsWith('seed_');
+                          const canInspectB = Boolean(m.clanBId) && !m.clanBId.startsWith('seed_');
+
+                          return (
+                            <div
+                              key={m.matchId}
+                              className={`p-4 rounded-xl border space-y-2.5 ${
+                                isMyMatch
+                                  ? 'bg-[#FBF3DC] border-[#B47B2B]'
+                                  : 'bg-[#EAD9BC] border-[#C7AE88]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-[#6A5037]">
+                                <span className="font-semibold">{m.slotLabel}</span>
+                                <span className={`${statusInfo.toneClass} font-mono-nums`}>
+                                  {statusInfo.label}
+                                  {typeof statusInfo.countdownMs === 'number' &&
+                                  statusInfo.countdownMs > 0
+                                    ? ` · ${formatCountdown(statusInfo.countdownMs)}`
+                                    : ''}
+                                </span>
+                              </div>
+
+                              {/* Side A */}
+                              <div
+                                className={`flex items-center justify-between gap-2 text-sm ${
+                                  m.winnerClanId && m.winnerClanId === m.clanAId
+                                    ? 'text-[#9E2A2B] font-bold'
+                                    : 'text-[#2A1D12]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  {canInspectA ? (
+                                    <ClanCrestSvg
+                                      config={resolveClanCrest(m.clanAId, m.clanACrest)}
+                                      size={22}
+                                      className="shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-[22px] h-[22px] rounded bg-[#DFCCA8] border border-[#B99C72] shrink-0" />
+                                  )}
+                                  {typeof m.clanASeed === 'number' && m.clanASeed > 0 && (
+                                    <span className="text-[10px] font-mono-nums font-bold text-[#7A4A0B] shrink-0">
+                                      #{m.clanASeed}
+                                    </span>
+                                  )}
+                                  {canInspectA ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectClan(m.clanAId)}
+                                      className="truncate hover:underline text-left"
+                                    >
+                                      {m.clanAName}{' '}
+                                      {m.clanAFaculty ? (
+                                        <span className="text-[11px] text-[#6A5037]">
+                                          ({m.clanAFaculty})
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  ) : (
+                                    <span className="truncate text-[#6A5037]">{m.clanAName}</span>
+                                  )}
+                                </div>
+                                <span className="font-mono-nums font-bold shrink-0">
+                                  {m.bye ? '—' : m.scoreA}
+                                </span>
+                              </div>
+
+                              {/* Side B */}
+                              <div
+                                className={`flex items-center justify-between gap-2 text-sm ${
+                                  m.winnerClanId && m.winnerClanId === m.clanBId
+                                    ? 'text-[#9E2A2B] font-bold'
+                                    : 'text-[#2A1D12]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  {canInspectB ? (
+                                    <ClanCrestSvg
+                                      config={resolveClanCrest(m.clanBId, m.clanBCrest)}
+                                      size={22}
+                                      className="shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-[22px] h-[22px] rounded bg-[#DFCCA8] border border-[#B99C72] shrink-0" />
+                                  )}
+                                  {typeof m.clanBSeed === 'number' && m.clanBSeed > 0 && (
+                                    <span className="text-[10px] font-mono-nums font-bold text-[#7A4A0B] shrink-0">
+                                      #{m.clanBSeed}
+                                    </span>
+                                  )}
+                                  {canInspectB ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectClan(m.clanBId)}
+                                      className="truncate hover:underline text-left"
+                                    >
+                                      {m.clanBName}{' '}
+                                      {m.clanBFaculty ? (
+                                        <span className="text-[11px] text-[#6A5037]">
+                                          ({m.clanBFaculty})
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  ) : (
+                                    <span className="truncate text-[#6A5037]">{m.clanBName}</span>
+                                  )}
+                                </div>
+                                <span className="font-mono-nums font-bold shrink-0">
+                                  {m.bye ? '—' : m.scoreB}
+                                </span>
+                              </div>
+
+                              {(m.forfeitReason || m.tiebreakHigherSeed) && (
+                                <p className="text-[11px] text-[#7A4A0B] leading-snug pt-0.5">
+                                  {m.forfeitReason || 'Nerešeno posle 30 min — prolazi bolje rangirani klan.'}
+                                </p>
+                              )}
+
+                              {isMyMatch && m.battleId && !m.bye && (
+                                <button
+                                  type="button"
+                                  onClick={() => enterPlayoffBattle(m.battleId!)}
+                                  className="w-full mt-1 py-2 px-3 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                                >
+                                  <Swords className="w-3.5 h-3.5" />
+                                  Uđi u meč
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 

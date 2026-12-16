@@ -384,9 +384,33 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
   });
 
+  const playoffRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    now,
+  });
+
+  app.get('/api/playoff/current', playoffRateLimit, async (_req, res) => {
+    try {
+      const tournament = await options.store.syncCurrentPlayoff(now());
+      res.json({ tournament });
+    } catch (err) {
+      sendError(res, err, 'Greška pri učitavanju Playoff turnira.');
+    }
+  });
+
+  app.post('/api/playoff/current', playoffRateLimit, async (_req, res) => {
+    try {
+      const tournament = await options.store.syncCurrentPlayoff(now());
+      res.json({ tournament });
+    } catch (err) {
+      sendError(res, err, 'Greška pri sinhronizaciji Playoff turnira.');
+    }
+  });
+
   app.post('/api/playoff/ensure', requireAuth, async (_req: AuthenticatedRequest, res) => {
     try {
-      const tournament = await options.store.ensurePlayoffTournament();
+      const tournament = await options.store.syncCurrentPlayoff(now());
       res.json({ tournament });
     } catch (err) {
       sendError(res, err, 'Greška pri učitavanju Playoff turnira.');
@@ -401,10 +425,10 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       return;
     }
     try {
-      const tournament = await options.store.advancePlayoff(now());
+      const tournament = await options.store.syncCurrentPlayoff(now());
       res.json({ tournament });
     } catch (err) {
-      sendError(res, err, 'Greška pri odigravanju Playoff runde.');
+      sendError(res, err, 'Greška pri osvežavanju Playoff runde.');
     }
   });
 

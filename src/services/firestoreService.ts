@@ -16,14 +16,14 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_GAME_STATS,
   getBelgradeDateString,
   getDeterministicClanId,
+  getWeeklyPlayoffSchedule,
   NOVI_SAD_DEPARTMENTS,
-  NOVI_SAD_FACULTIES,
   sanitizeAvatarConfig,
   sanitizeCrestConfig,
 } from '../../shared/noviSadData';
@@ -36,7 +36,6 @@ import type {
   CrestConfig,
   FacultyFirestoreState,
   FriendshipDoc,
-  PlayoffMatchEntry,
   PlayoffTournamentDoc,
   StudyYear,
   UserProfilePublic,
@@ -523,139 +522,48 @@ export async function submitBattleBoardScore(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Saturday Faks Ratovi Playoff
+// Weekly Faks Ratovi Playoff
 // ---------------------------------------------------------------------------
-export async function fetchOrBuildPlayoffTournament(
-  clans: ClanDoc[],
-): Promise<PlayoffTournamentDoc> {
-  const tournamentId = 'faks_rat_current';
-  const ref = doc(db, 'playoff_tournaments', tournamentId);
+export async function fetchCurrentPlayoffTournament(): Promise<PlayoffTournamentDoc> {
   try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      return snap.data() as PlayoffTournamentDoc;
-    }
-  } catch {
-    // Fall through to build local representation if unauthenticated
-  }
-
-  // Pick #1 clan per faculty (top 8 faculties)
-  const topByFaculty: ClanDoc[] = [];
-  for (const fac of NOVI_SAD_FACULTIES) {
-    const facClans = clans
-      .filter((c) => c.facultyId === fac.id)
-      .sort((a, b) => b.points - a.points);
-    if (facClans[0]) topByFaculty.push(facClans[0]);
-  }
-  topByFaculty.sort((a, b) => b.points - a.points);
-  const seeds = topByFaculty.slice(0, 8);
-
-  const qfPairs = [
-    [0, 7, 'QF 1'],
-    [3, 4, 'QF 2'],
-    [1, 6, 'QF 3'],
-    [2, 5, 'QF 4'],
-  ] as const;
-
-  const matches: PlayoffMatchEntry[] = qfPairs.map(([iA, iB, label], idx) => {
-    const a = seeds[iA];
-    const b = seeds[iB];
-    return {
-      matchId: `qf_${idx + 1}`,
-      round: 'quarterfinal',
-      windowLabel: 'Subota 12:00 – 14:30',
-      slotLabel: label,
-      clanAId: a?.id ?? `seed_${iA}`,
-      clanAName: a?.name ?? 'TBD',
-      clanAFaculty: a?.facultyId?.toUpperCase() ?? 'NS',
-      clanBId: b?.id ?? `seed_${iB}`,
-      clanBName: b?.name ?? 'TBD',
-      clanBFaculty: b?.facultyId?.toUpperCase() ?? 'NS',
-      scoreA: 0,
-      scoreB: 0,
-      winnerClanId: '',
-      status: 'scheduled',
-    };
-  });
-
-  // Add SF and Final placeholders
-  matches.push(
-    {
-      matchId: 'sf_1',
-      round: 'semifinal',
-      windowLabel: 'Subota 15:30 – 18:00',
-      slotLabel: 'SF 1',
-      clanAId: '',
-      clanAName: 'Pobednik QF 1',
-      clanAFaculty: '',
-      clanBId: '',
-      clanBName: 'Pobednik QF 2',
-      clanBFaculty: '',
-      scoreA: 0,
-      scoreB: 0,
-      winnerClanId: '',
-      status: 'scheduled',
-    },
-    {
-      matchId: 'sf_2',
-      round: 'semifinal',
-      windowLabel: 'Subota 15:30 – 18:00',
-      slotLabel: 'SF 2',
-      clanAId: '',
-      clanAName: 'Pobednik QF 3',
-      clanAFaculty: '',
-      clanBId: '',
-      clanBName: 'Pobednik QF 4',
-      clanBFaculty: '',
-      scoreA: 0,
-      scoreB: 0,
-      winnerClanId: '',
-      status: 'scheduled',
-    },
-    {
-      matchId: 'final_1',
-      round: 'final',
-      windowLabel: 'Subota 19:30 – 22:00',
-      slotLabel: 'FINALE',
-      clanAId: '',
-      clanAName: 'Pobednik SF 1',
-      clanAFaculty: '',
-      clanBId: '',
-      clanBName: 'Pobednik SF 2',
-      clanBFaculty: '',
-      scoreA: 0,
-      scoreB: 0,
-      winnerClanId: '',
-      status: 'scheduled',
-    },
-  );
-
-  const initial: PlayoffTournamentDoc = {
-    id: tournamentId,
-    weekLabel: 'Subotnji Faks Rat — Sezona Novi Sad',
-    status: 'quarterfinals',
-    championClanId: '',
-    championClanName: '',
-    championFacultyId: '',
-    matches,
-  };
-
-  if (auth.currentUser) {
+    const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/current', {
+      method: 'GET',
+    });
+    return res.tournament;
+  } catch (error) {
+    const schedule = getWeeklyPlayoffSchedule();
     try {
-      const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/ensure', {
-        method: 'POST',
-      });
-      return res.tournament;
+      const snap = await getDoc(doc(db, 'playoff_tournaments', schedule.weekId));
+      if (snap.exists()) {
+        return snap.data() as PlayoffTournamentDoc;
+      }
     } catch {
-      // Fall through to read-only local representation if server ensure fails
+      // Ignore fallback read failure and rethrow original API error
     }
+    throw error;
   }
-  return initial;
 }
 
-export async function advancePlayoffRound(): Promise<PlayoffTournamentDoc> {
-  const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/advance', {
+export async function syncCurrentPlayoffTournament(): Promise<PlayoffTournamentDoc> {
+  const res = await apiFetch<{ tournament: PlayoffTournamentDoc }>('/api/playoff/current', {
     method: 'POST',
   });
   return res.tournament;
+}
+
+export function subscribePlayoffTournament(
+  tournamentId: string,
+  onData: (tournament: PlayoffTournamentDoc | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'playoff_tournaments', tournamentId),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as PlayoffTournamentDoc) : null);
+    },
+    (err) => {
+      console.error(`subscribePlayoffTournament(${tournamentId}) error:`, err);
+      onError?.(err);
+    },
+  );
 }

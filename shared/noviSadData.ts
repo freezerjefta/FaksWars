@@ -453,3 +453,207 @@ export function getBelgradeDateString(nowMs: number = Date.now()): string {
   return belgradeDateFormatter.format(new Date(nowMs));
 }
 
+export const PLAYOFF_TIMEZONE = 'Europe/Belgrade';
+
+export const PLAYOFF_SCHEDULE = {
+  lockWeekday: 5, // Petak (1 = Pon ... 7 = Ned)
+  lockHour: 20,
+  lockMinute: 0,
+  qfWeekday: 6, // Subota
+  qfHour: 18,
+  qfMinute: 0,
+  sfWeekday: 6, // Subota
+  sfHour: 19,
+  sfMinute: 0,
+  finalWeekday: 6, // Subota
+  finalHour: 20,
+  finalMinute: 0,
+} as const;
+
+export const PLAYOFF_MIN_CLAN_MEMBERS = 5;
+export const PLAYOFF_MAX_CLANS = 8;
+export const PLAYOFF_MIN_CLANS = 2;
+
+export const PLAYOFF_PRIZES = {
+  winner: 100,
+  runnerUp: 40,
+  semifinalist: 15,
+} as const;
+
+const belgradeWallClockFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: PLAYOFF_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+export interface BelgradeWallClockParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  isoWeekday: number; // 1 = Monday .. 7 = Sunday
+}
+
+export function getBelgradeWallClockParts(ms: number): BelgradeWallClockParts {
+  const parts = belgradeWallClockFormatter.formatToParts(new Date(ms));
+  const map: Record<string, number> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') {
+      map[p.type] = Number(p.value);
+    }
+  }
+  const year = map.year;
+  const month = map.month;
+  const day = map.day;
+  const utcDay = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const isoWeekday = utcDay === 0 ? 7 : utcDay;
+  return {
+    year,
+    month,
+    day,
+    hour: map.hour ?? 0,
+    minute: map.minute ?? 0,
+    second: map.second ?? 0,
+    isoWeekday,
+  };
+}
+
+export function belgradeLocalToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number = 0,
+): number {
+  const targetUtcAsLocal = Date.UTC(year, month - 1, day, hour, minute, second);
+  let guess = targetUtcAsLocal - 3600 * 1000;
+  for (let i = 0; i < 3; i++) {
+    const p = getBelgradeWallClockParts(guess);
+    const actualAsLocal = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diff = targetUtcAsLocal - actualAsLocal;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+
+function addCalendarDays(year: number, month: number, day: number, deltaDays: number) {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  };
+}
+
+function formatTimeHHMM(hour: number, minute: number): string {
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+export interface WeeklyPlayoffSchedule {
+  weekId: string;
+  weekLabel: string;
+  lockAtMs: number;
+  lockAtIso: string;
+  qfAtMs: number;
+  qfAtIso: string;
+  sfAtMs: number;
+  sfAtIso: string;
+  finalAtMs: number;
+  finalAtIso: string;
+  nextLockAtMs: number;
+  nextLockAtIso: string;
+  prevWeekRefMs: number;
+}
+
+export function getWeeklyPlayoffSchedule(nowMs: number = Date.now()): WeeklyPlayoffSchedule {
+  const p = getBelgradeWallClockParts(nowMs);
+  const monday = addCalendarDays(p.year, p.month, p.day, -(p.isoWeekday - 1));
+
+  // ISO-8601 week number: Thursday of the same week determines ISO year & week
+  const thursdayDate = new Date(Date.UTC(monday.year, monday.month - 1, monday.day + 3));
+  const isoYear = thursdayDate.getUTCFullYear();
+  const jan1 = new Date(Date.UTC(isoYear, 0, 1));
+  const isoWeek = Math.ceil(((thursdayDate.getTime() - jan1.getTime()) / 86_400_000 + 1) / 7);
+  const weekId = `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+
+  const lockDay = addCalendarDays(monday.year, monday.month, monday.day, PLAYOFF_SCHEDULE.lockWeekday - 1);
+  const qfDay = addCalendarDays(monday.year, monday.month, monday.day, PLAYOFF_SCHEDULE.qfWeekday - 1);
+  const sfDay = addCalendarDays(monday.year, monday.month, monday.day, PLAYOFF_SCHEDULE.sfWeekday - 1);
+  const finDay = addCalendarDays(monday.year, monday.month, monday.day, PLAYOFF_SCHEDULE.finalWeekday - 1);
+  const nextLockDay = addCalendarDays(lockDay.year, lockDay.month, lockDay.day, 7);
+
+  const lockAtMs = belgradeLocalToUtcMs(
+    lockDay.year,
+    lockDay.month,
+    lockDay.day,
+    PLAYOFF_SCHEDULE.lockHour,
+    PLAYOFF_SCHEDULE.lockMinute,
+  );
+  const qfAtMs = belgradeLocalToUtcMs(
+    qfDay.year,
+    qfDay.month,
+    qfDay.day,
+    PLAYOFF_SCHEDULE.qfHour,
+    PLAYOFF_SCHEDULE.qfMinute,
+  );
+  const sfAtMs = belgradeLocalToUtcMs(
+    sfDay.year,
+    sfDay.month,
+    sfDay.day,
+    PLAYOFF_SCHEDULE.sfHour,
+    PLAYOFF_SCHEDULE.sfMinute,
+  );
+  const finalAtMs = belgradeLocalToUtcMs(
+    finDay.year,
+    finDay.month,
+    finDay.day,
+    PLAYOFF_SCHEDULE.finalHour,
+    PLAYOFF_SCHEDULE.finalMinute,
+  );
+  const nextLockAtMs = belgradeLocalToUtcMs(
+    nextLockDay.year,
+    nextLockDay.month,
+    nextLockDay.day,
+    PLAYOFF_SCHEDULE.lockHour,
+    PLAYOFF_SCHEDULE.lockMinute,
+  );
+
+  const prevThursdayMs = Date.UTC(monday.year, monday.month - 1, monday.day - 4, 12, 0, 0);
+
+  return {
+    weekId,
+    weekLabel: `Subotnji Faks Rat · ${weekId}`,
+    lockAtMs,
+    lockAtIso: new Date(lockAtMs).toISOString(),
+    qfAtMs,
+    qfAtIso: new Date(qfAtMs).toISOString(),
+    sfAtMs,
+    sfAtIso: new Date(sfAtMs).toISOString(),
+    finalAtMs,
+    finalAtIso: new Date(finalAtMs).toISOString(),
+    nextLockAtMs,
+    nextLockAtIso: new Date(nextLockAtMs).toISOString(),
+    prevWeekRefMs: prevThursdayMs,
+  };
+}
+
+export function getPlayoffRoundWindowLabel(round: 'quarterfinal' | 'semifinal' | 'final'): string {
+  if (round === 'quarterfinal') {
+    return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.qfHour, PLAYOFF_SCHEDULE.qfMinute)}`;
+  }
+  if (round === 'semifinal') {
+    return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.sfHour, PLAYOFF_SCHEDULE.sfMinute)}`;
+  }
+  return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.finalHour, PLAYOFF_SCHEDULE.finalMinute)}`;
+}
+
+

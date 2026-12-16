@@ -22,6 +22,7 @@ import {
 import { auth } from './firebase';
 import {
   DEFAULT_CREST_CONFIG,
+  getWeeklyPlayoffSchedule,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
 } from '../shared/noviSadData';
@@ -42,12 +43,14 @@ import {
   fetchAllClans,
   fetchAllFaculties,
   fetchClanById,
+  fetchCurrentPlayoffTournament,
   fetchMyFriendships,
-  fetchOrBuildPlayoffTournament,
   getUserProfile,
   joinMyClanOnServer,
   subscribeClan,
   subscribeFacultyBattles,
+  subscribePlayoffTournament,
+  syncCurrentPlayoffTournament,
   updateClanIdentity,
   updateUserAvatar,
 } from './services/firestoreService';
@@ -181,8 +184,10 @@ export default function App() {
       setClans(mergedClans);
       setFacultyStates(fetchedFacs);
 
-      const po = await fetchOrBuildPlayoffTournament(mergedClans);
-      setPlayoff(po);
+      const po = await fetchCurrentPlayoffTournament().catch(() => null);
+      if (po) {
+        setPlayoff(po);
+      }
 
       if (userProfile) {
         const myFriends = await fetchMyFriendships(userProfile.uid);
@@ -193,6 +198,25 @@ export default function App() {
         console.error('Failed loading world data:', err);
       }
     }
+  }, []);
+
+  const syncPlayoff = useCallback(async (): Promise<PlayoffTournamentDoc> => {
+    const next = await syncCurrentPlayoffTournament();
+    setPlayoff((prev) => {
+      const newlyCompleted = next.status === 'completed' && prev?.status !== 'completed';
+      if (newlyCompleted) {
+        Promise.all([fetchAllClans(), fetchAllFaculties()])
+          .then(([freshClans, freshFacs]) => {
+            setClans(freshClans);
+            setFacultyStates(freshFacs);
+          })
+          .catch(() => {
+            // Best-effort refresh
+          });
+      }
+      return next;
+    });
+    return next;
   }, []);
 
   useEffect(() => {
@@ -274,6 +298,31 @@ export default function App() {
       unsubClan();
     };
   }, [firebaseUser, profile?.uid, profile?.facultyId, profile?.clanId]);
+
+  const activePlayoffDocId = playoff?.id || getWeeklyPlayoffSchedule().weekId;
+
+  useEffect(() => {
+    if (!activePlayoffDocId) return;
+    const unsubPlayoff = subscribePlayoffTournament(activePlayoffDocId, (liveTournament) => {
+      if (!liveTournament) return;
+      setPlayoff((prev) => {
+        if (liveTournament.status === 'completed' && prev?.status !== 'completed') {
+          Promise.all([fetchAllClans(), fetchAllFaculties()])
+            .then(([freshClans, freshFacs]) => {
+              setClans(freshClans);
+              setFacultyStates(freshFacs);
+            })
+            .catch(() => {
+              // Best-effort refresh
+            });
+        }
+        return liveTournament;
+      });
+    });
+    return () => {
+      unsubPlayoff();
+    };
+  }, [activePlayoffDocId]);
 
   async function handleGoogleLogin() {
     if (signingIn) return;
@@ -589,6 +638,7 @@ export default function App() {
             onClearPreselected={() => setPreselectedDefender(null)}
             onOpenCrestBuilder={() => setShowCrestModal(true)}
             onInspectClan={handleInspectClan}
+            onSyncPlayoff={syncPlayoff}
             onRefreshAll={() => loadWorldData(profile)}
             onRefreshProfile={refreshMyProfile}
           />

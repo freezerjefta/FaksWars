@@ -13,10 +13,12 @@ import {
   BATTLE_MIN_START_REMAINING_MS,
   formatClanSubtitle,
   getBelgradeDateString,
+  getWeeklyPlayoffSchedule,
   MAX_BOARDS_PER_PLAYER,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
   sanitizeCrestConfig,
+  type WeeklyPlayoffSchedule,
 } from '../shared/noviSadData.ts';
 import type {
   BattleBoardDoc,
@@ -51,6 +53,17 @@ import {
   type SkockoSymbol,
 } from './gameEngine.ts';
 import { HttpError } from './httpError.ts';
+import {
+  buildInitialPlayoffTournament,
+  buildPlayoffBattlePayload,
+  buildUpcomingPlayoffShell,
+  computePlayoffPrizes,
+  deriveTournamentStatus,
+  getMatchScheduledStartMs,
+  getPlayoffBattleId,
+  propagateBracketSlots,
+  resolveHigherSeedClanId,
+} from './playoffLogic.ts';
 
 export { HttpError };
 
@@ -310,8 +323,7 @@ export interface ServerStore {
     timeMs: number;
   }>;
 
-  ensurePlayoffTournament(): Promise<PlayoffTournamentDoc>;
-  advancePlayoff(nowMs: number): Promise<PlayoffTournamentDoc>;
+  syncCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc>;
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +706,11 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const boards = boardSnaps.filter((s) => s.exists).map((s) => s.data() as BattleBoardDoc);
 
         if (battle.status === 'lineup' && nowMs >= getBattleLineupExpiresAtMs(battle)) {
+          if (battle.isPlayoff) {
+            return {
+              expiredError: 'Vreme za biranje tabli za ovu Playoff rundu je isteklo.',
+            };
+          }
           tx.update(battleRef, {
             status: 'cancelled',
             winnerClanId: '',
@@ -785,7 +802,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         let endsAt = battle.endsAt;
         let expiresAt = battle.expiresAt;
 
-        if (allFilled) {
+        if (allFilled && !battle.isPlayoff) {
           nextStatus = 'active';
           startedAt = new Date(nowMs).toISOString();
           endsAt = new Date(nowMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
@@ -860,6 +877,11 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         const boards = boardSnaps.filter((s) => s.exists).map((s) => s.data() as BattleBoardDoc);
 
         if (battle.status === 'lineup' && nowMs >= getBattleLineupExpiresAtMs(battle)) {
+          if (battle.isPlayoff) {
+            return {
+              expiredError: 'Vreme za biranje tabli za ovu Playoff rundu je isteklo.',
+            };
+          }
           tx.update(battleRef, {
             status: 'cancelled',
             winnerClanId: '',
@@ -988,7 +1010,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         }
 
         if (battle.status === 'lineup') {
-          if (nowMs < getBattleLineupExpiresAtMs(battle)) {
+          if (battle.isPlayoff || nowMs < getBattleLineupExpiresAtMs(battle)) {
             return { battle, boards, finalized: false };
           }
           const finalizedAt = new Date(nowMs).toISOString();
@@ -1078,7 +1100,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        if (summary.status === 'completed' && summary.winnerSide !== 'draw') {
+        if (!battle.isPlayoff && summary.status === 'completed' && summary.winnerSide !== 'draw') {
           const challengerWon = summary.winnerSide === 'challenger';
           const winnerClanRef = challengerWon ? challengerClanRef : defenderClanRef;
           const loserClanRef = challengerWon ? defenderClanRef : challengerClanRef;
@@ -1160,11 +1182,16 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const user = userSnap.data() as UserProfilePublic;
 
       if (battle.status === 'lineup') {
-        if (nowMs >= getBattleLineupExpiresAtMs(battle)) {
+        if (!battle.isPlayoff && nowMs >= getBattleLineupExpiresAtMs(battle)) {
           await this.finalizeBattle(battleId, nowMs);
           throw new HttpError(400, 'Vreme za biranje tabli (2 sata) je isteklo. Bitka je otkazana.');
         }
-        throw new HttpError(400, 'Bitka je još u fazi biranja tabli.');
+        throw new HttpError(
+          400,
+          battle.isPlayoff
+            ? 'Playoff meč još nije počeo (kreće u zakazano vreme runde).'
+            : 'Bitka je još u fazi biranja tabli.',
+        );
       }
 
       if (battle.status === 'active' && nowMs >= getBattleEndsAtMs(battle)) {
@@ -1409,7 +1436,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           throw new HttpError(400, 'Bitka je već završena, istekla ili otkazana.');
         }
         if (battle.status === 'lineup') {
-          if (nowMs >= getBattleLineupExpiresAtMs(battle)) {
+          if (!battle.isPlayoff && nowMs >= getBattleLineupExpiresAtMs(battle)) {
             tx.update(battleRef, {
               status: 'cancelled',
               winnerClanId: '',
@@ -1506,7 +1533,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
               updatedAt: FieldValue.serverTimestamp(),
             });
 
-            if (summary.status === 'completed' && summary.winnerSide !== 'draw') {
+            if (!battle.isPlayoff && summary.status === 'completed' && summary.winnerSide !== 'draw') {
               const challengerWon = summary.winnerSide === 'challenger';
               const winnerClanRef = challengerWon ? challengerClanRef : defenderClanRef;
               const loserClanRef = challengerWon ? defenderClanRef : challengerClanRef;
@@ -1774,7 +1801,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             updatedAt: FieldValue.serverTimestamp(),
           });
 
-          if (summary.status === 'completed' && summary.winnerSide !== 'draw') {
+          if (!battle.isPlayoff && summary.status === 'completed' && summary.winnerSide !== 'draw') {
             const challengerWon = summary.winnerSide === 'challenger';
             const winnerClanRef = challengerWon ? challengerClanRef : defenderClanRef;
             const loserClanRef = challengerWon ? defenderClanRef : challengerClanRef;
@@ -1850,259 +1877,534 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       };
     },
 
-    async ensurePlayoffTournament() {
-      const tournamentId = 'faks_rat_current';
-      const ref = db.collection('playoff_tournaments').doc(tournamentId);
-      const snap = await ref.get();
-      if (snap.exists) {
-        return snap.data() as PlayoffTournamentDoc;
-      }
+    async syncCurrentPlayoff(nowMs) {
+      const thisWeek = getWeeklyPlayoffSchedule(nowMs);
+      const prevWeek = getWeeklyPlayoffSchedule(thisWeek.prevWeekRefMs);
 
-      const clansSnap = await db.collection('clans').orderBy('points', 'desc').limit(120).get();
-      const clans = clansSnap.docs
-        .map((d) => d.data() as ClanDoc)
-        .filter((c) => !c.isStarterRival);
+      const syncWeekInTx = async (
+        schedule: WeeklyPlayoffSchedule,
+        allowCreate: boolean,
+      ): Promise<PlayoffTournamentDoc | null> => {
+        const tournamentRef = db.collection('playoff_tournaments').doc(schedule.weekId);
+        const matchIds = ['qf_1', 'qf_2', 'qf_3', 'qf_4', 'sf_1', 'sf_2', 'final_1'] as const;
+        const battleRefs = matchIds.map((mId) =>
+          db.collection('clan_battles').doc(getPlayoffBattleId(schedule.weekId, mId)),
+        );
 
-      const topByFaculty: ClanDoc[] = [];
-      for (const fac of NOVI_SAD_FACULTIES) {
-        const facClans = clans
-          .filter((c) => c.facultyId === fac.id)
-          .sort((a, b) => b.points - a.points);
-        if (facClans[0]) topByFaculty.push(facClans[0]);
-      }
-      topByFaculty.sort((a, b) => b.points - a.points);
-      const seeds = topByFaculty.slice(0, 8);
+        return db.runTransaction(async (tx) => {
+          // PHASE 1: ALL READS BEFORE ANY WRITES
+          const [tournamentSnap, clansSnap, facultiesSnap, ...battleSnaps] = await Promise.all([
+            tx.get(tournamentRef),
+            tx.get(db.collection('clans').orderBy('points', 'desc').limit(250)),
+            tx.get(db.collection('faculties').limit(20)),
+            ...battleRefs.map((ref) => tx.get(ref)),
+          ]);
 
-      const qfPairs = [
-        [0, 7, 'QF 1'],
-        [3, 4, 'QF 2'],
-        [1, 6, 'QF 3'],
-        [2, 5, 'QF 4'],
-      ] as const;
+          if (!tournamentSnap.exists && !allowCreate) {
+            return null;
+          }
 
-      const matches: PlayoffMatchEntry[] = qfPairs.map(([iA, iB, label], idx) => {
-        const a = seeds[iA];
-        const b = seeds[iB];
-        return {
-          matchId: `qf_${idx + 1}`,
-          round: 'quarterfinal',
-          windowLabel: 'Subota 12:00 – 14:30',
-          slotLabel: label,
-          clanAId: a?.id ?? `seed_${iA}`,
-          clanAName: a?.name ?? 'TBD',
-          clanAFaculty: a?.facultyId?.toUpperCase() ?? 'NS',
-          clanBId: b?.id ?? `seed_${iB}`,
-          clanBName: b?.name ?? 'TBD',
-          clanBFaculty: b?.facultyId?.toUpperCase() ?? 'NS',
-          scoreA: 0,
-          scoreB: 0,
-          winnerClanId: '',
-          status: 'scheduled',
-        };
-      });
+          const existingTournament = tournamentSnap.exists
+            ? (tournamentSnap.data() as PlayoffTournamentDoc)
+            : null;
+          if (
+            existingTournament &&
+            (existingTournament.status === 'not_held' ||
+              (existingTournament.status === 'completed' && existingTournament.prizesAwarded))
+          ) {
+            return existingTournament;
+          }
 
-      matches.push(
-        {
-          matchId: 'sf_1',
-          round: 'semifinal',
-          windowLabel: 'Subota 15:30 – 18:00',
-          slotLabel: 'SF 1',
-          clanAId: '',
-          clanAName: 'Pobednik QF 1',
-          clanAFaculty: '',
-          clanBId: '',
-          clanBName: 'Pobednik QF 2',
-          clanBFaculty: '',
-          scoreA: 0,
-          scoreB: 0,
-          winnerClanId: '',
-          status: 'scheduled',
-        },
-        {
-          matchId: 'sf_2',
-          round: 'semifinal',
-          windowLabel: 'Subota 15:30 – 18:00',
-          slotLabel: 'SF 2',
-          clanAId: '',
-          clanAName: 'Pobednik QF 3',
-          clanAFaculty: '',
-          clanBId: '',
-          clanBName: 'Pobednik QF 4',
-          clanBFaculty: '',
-          scoreA: 0,
-          scoreB: 0,
-          winnerClanId: '',
-          status: 'scheduled',
-        },
-        {
-          matchId: 'final_1',
-          round: 'final',
-          windowLabel: 'Subota 19:30 – 22:00',
-          slotLabel: 'FINALE',
-          clanAId: '',
-          clanAName: 'Pobednik SF 1',
-          clanAFaculty: '',
-          clanBId: '',
-          clanBName: 'Pobednik SF 2',
-          clanBFaculty: '',
-          scoreA: 0,
-          scoreB: 0,
-          winnerClanId: '',
-          status: 'scheduled',
-        },
-      );
+          const clansMap = new Map<string, ClanDoc>();
+          const clanList: ClanDoc[] = [];
+          for (const d of clansSnap.docs) {
+            const c = d.data() as ClanDoc;
+            clansMap.set(c.id, c);
+            clanList.push(c);
+          }
 
-      const initial: PlayoffTournamentDoc = {
-        id: tournamentId,
-        weekLabel: 'Subotnji Faks Rat — Sezona Novi Sad',
-        status: 'quarterfinals',
-        championClanId: '',
-        championClanName: '',
-        championFacultyId: '',
-        matches,
-      };
+          const facultiesMap = new Map<string, FacultyFirestoreState>();
+          for (const d of facultiesSnap.docs) {
+            const f = d.data() as FacultyFirestoreState;
+            facultiesMap.set(f.id, f);
+          }
 
-      await ref.set({ ...initial, updatedAt: FieldValue.serverTimestamp() });
-      return initial;
-    },
+          const battlesMap = new Map<string, ClanBattleDoc>();
+          const activeBattleIds: string[] = [];
+          for (let i = 0; i < matchIds.length; i++) {
+            const bSnap = battleSnaps[i];
+            if (bSnap?.exists) {
+              const b = bSnap.data() as ClanBattleDoc;
+              battlesMap.set(b.id, b);
+              if (b.status === 'lineup' || b.status === 'active') {
+                activeBattleIds.push(b.id);
+              }
+            }
+          }
 
-    async advancePlayoff(nowMs) {
-      const tournamentId = 'faks_rat_current';
-      const ref = db.collection('playoff_tournaments').doc(tournamentId);
-      const clansSnap = await db.collection('clans').orderBy('points', 'desc').limit(120).get();
-      const clans = clansSnap.docs.map((d) => d.data() as ClanDoc);
-
-      return db.runTransaction(async (tx) => {
-        const snap = await tx.get(ref);
-        if (!snap.exists) {
-          throw new HttpError(404, 'Playoff turnir nije pronađen.');
-        }
-        const tournament = snap.data() as PlayoffTournamentDoc;
-        if (tournament.status === 'completed') {
-          throw new HttpError(400, 'Playoff turnir je već završen.');
-        }
-
-        const nextMatches = tournament.matches.map((m) => ({ ...m }));
-        let nextStatus: PlayoffTournamentDoc['status'] = tournament.status;
-        let championClanId = tournament.championClanId;
-        let championClanName = tournament.championClanName;
-        let championFacultyId = tournament.championFacultyId;
-
-        const pickWinner = (m: PlayoffMatchEntry) => {
-          const cA = clans.find((c) => c.id === m.clanAId);
-          const cB = clans.find((c) => c.id === m.clanBId);
-          const wA = (cA?.points ?? 300) + Math.random() * 140;
-          const wB = (cB?.points ?? 300) + Math.random() * 140;
-          const aWins = wA >= wB;
-          m.scoreA = aWins ? 3 : Math.random() > 0.5 ? 2 : 1;
-          m.scoreB = aWins ? (Math.random() > 0.5 ? 2 : 1) : 3;
-          m.winnerClanId = aWins ? m.clanAId : m.clanBId;
-          m.status = 'completed';
-          return aWins
-            ? { id: m.clanAId, name: m.clanAName, fac: m.clanAFaculty }
-            : { id: m.clanBId, name: m.clanBName, fac: m.clanBFaculty };
-        };
-
-        const qfs = nextMatches.filter((m) => m.round === 'quarterfinal');
-        const sfs = nextMatches.filter((m) => m.round === 'semifinal');
-        const fin = nextMatches.find((m) => m.round === 'final');
-
-        if (qfs.some((m) => m.status !== 'completed')) {
-          const winners = qfs.map((m) =>
-            m.status === 'completed'
-              ? {
-                  id: m.winnerClanId,
-                  name: m.winnerClanId === m.clanAId ? m.clanAName : m.clanBName,
-                  fac: m.winnerClanId === m.clanAId ? m.clanAFaculty : m.clanBFaculty,
+          // Read boards & private_scores for non-completed playoff battles
+          const boardsByBattle = new Map<string, BattleBoardDoc[]>();
+          const privateByBattle = new Map<string, Map<number, PrivateBoardScoreDoc>>();
+          if (activeBattleIds.length > 0) {
+            const boardReads = await Promise.all(
+              activeBattleIds.map(async (bId) => {
+                const bRef = db.collection('clan_battles').doc(bId);
+                const boardRefs = [1, 2, 3, 4, 5].map((n) => bRef.collection('boards').doc(String(n)));
+                const privRefs = [1, 2, 3, 4, 5].map((n) =>
+                  bRef.collection('private_scores').doc(String(n)),
+                );
+                const snaps = await Promise.all([
+                  ...boardRefs.map((r) => tx.get(r)),
+                  ...privRefs.map((r) => tx.get(r)),
+                ]);
+                return { bId, boardSnaps: snaps.slice(0, 5), privSnaps: snaps.slice(5, 10) };
+              }),
+            );
+            for (const entry of boardReads) {
+              boardsByBattle.set(
+                entry.bId,
+                entry.boardSnaps.filter((s) => s.exists).map((s) => s.data() as BattleBoardDoc),
+              );
+              const pMap = new Map<number, PrivateBoardScoreDoc>();
+              for (const ps of entry.privSnaps) {
+                if (ps.exists) {
+                  const pData = ps.data() as PrivateBoardScoreDoc;
+                  pMap.set(pData.boardNumber, pData);
                 }
-              : pickWinner(m),
-          );
-          if (sfs[0]) {
-            sfs[0].clanAId = winners[0].id;
-            sfs[0].clanAName = winners[0].name;
-            sfs[0].clanAFaculty = winners[0].fac;
-            sfs[0].clanBId = winners[1].id;
-            sfs[0].clanBName = winners[1].name;
-            sfs[0].clanBFaculty = winners[1].fac;
-            sfs[0].status = 'live';
+              }
+              privateByBattle.set(entry.bId, pMap);
+            }
           }
-          if (sfs[1]) {
-            sfs[1].clanAId = winners[2].id;
-            sfs[1].clanAName = winners[2].name;
-            sfs[1].clanAFaculty = winners[2].fac;
-            sfs[1].clanBId = winners[3].id;
-            sfs[1].clanBName = winners[3].name;
-            sfs[1].clanBFaculty = winners[3].fac;
-            sfs[1].status = 'live';
-          }
-          nextStatus = 'semifinals';
-        } else if (sfs.some((m) => m.status !== 'completed')) {
-          const winners = sfs.map((m) =>
-            m.status === 'completed'
-              ? {
-                  id: m.winnerClanId,
-                  name: m.winnerClanId === m.clanAId ? m.clanAName : m.clanBName,
-                  fac: m.winnerClanId === m.clanAId ? m.clanAFaculty : m.clanBFaculty,
-                }
-              : pickWinner(m),
-          );
-          if (fin) {
-            fin.clanAId = winners[0].id;
-            fin.clanAName = winners[0].name;
-            fin.clanAFaculty = winners[0].fac;
-            fin.clanBId = winners[1].id;
-            fin.clanBName = winners[1].name;
-            fin.clanBFaculty = winners[1].fac;
-            fin.status = 'live';
-          }
-          nextStatus = 'finals';
-        } else if (fin && fin.status !== 'completed') {
-          const champ = pickWinner(fin);
-          championClanId = champ.id;
-          championClanName = champ.name;
-          championFacultyId = champ.fac.toLowerCase();
-          nextStatus = 'completed';
 
-          const facMatch = NOVI_SAD_FACULTIES.find(
-            (f) =>
-              f.id === championFacultyId ||
-              f.shortName.toLowerCase() === champ.fac.toLowerCase(),
+          // Pre-read player award targets for any existing active battle that is finishing right now
+          const allPendingAwards: BoardPlayerAward[] = [];
+          for (const bId of activeBattleIds) {
+            const b = battlesMap.get(bId);
+            if (!b || b.status !== 'active') continue;
+            const bBoards = boardsByBattle.get(bId) ?? [];
+            const pMap = privateByBattle.get(bId);
+            const allResolved = bBoards.length === 5 && bBoards.every((bd) => bd.status === 'resolved');
+            const endsAtMs = getBattleEndsAtMs(b);
+            if (allResolved || nowMs >= endsAtMs + BATTLE_END_GRACE_MS) {
+              const resolved = bBoards.map((bd) =>
+                resolveBoardOutcome(bd, b.isRivalSimulation, pMap?.get(bd.boardNumber)),
+              );
+              allPendingAwards.push(...collectResolvedBoardAwards(b, bBoards, resolved));
+            }
+          }
+          const awardTargets = await readAwardTargets(db, tx, allPendingAwards);
+
+          // PHASE 2: COMPUTE & WRITE
+          const tournament: PlayoffTournamentDoc = existingTournament
+            ? {
+                ...existingTournament,
+                matches: existingTournament.matches.map((m) => ({ ...m })),
+              }
+            : buildInitialPlayoffTournament(schedule, clanList);
+
+          if (tournament.status === 'not_held') {
+            tx.set(tournamentRef, {
+              ...tournament,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            return tournament;
+          }
+
+          const newBattlesToCreate: Array<{
+            battle: ClanBattleDoc;
+            boards: BattleBoardDoc[];
+            privateScores: PrivateBoardScoreDoc[];
+          }> = [];
+          const updatedBattles = new Map<string, Record<string, unknown>>();
+          const updatedBoards: Array<{ battleId: string; board: BattleBoardDoc }> = [];
+          const roundAwardsToWrite: BoardPlayerAward[] = [];
+
+          for (const round of ['quarterfinal', 'semifinal', 'final'] as const) {
+            propagateBracketSlots(tournament.matches);
+            const roundStartMs =
+              round === 'quarterfinal'
+                ? schedule.qfAtMs
+                : round === 'semifinal'
+                  ? schedule.sfAtMs
+                  : schedule.finalAtMs;
+
+            for (const m of tournament.matches) {
+              if (m.round !== round) continue;
+              if (m.status === 'completed') continue;
+              if (!m.clanAId || !m.clanBId) continue;
+
+              const bId = m.battleId || getPlayoffBattleId(schedule.weekId, m.matchId);
+              m.battleId = bId;
+              m.scheduledStartAt = m.scheduledStartAt || new Date(roundStartMs).toISOString();
+
+              let battle = battlesMap.get(bId);
+              if (!battle) {
+                const clanA = clansMap.get(m.clanAId);
+                const clanB = clansMap.get(m.clanBId);
+                if (!clanA || !clanB) continue;
+
+                const payload = buildPlayoffBattlePayload({
+                  weekId: schedule.weekId,
+                  match: m,
+                  clanA,
+                  clanB,
+                  scheduledStartMs: roundStartMs,
+                  createdAtMs: nowMs,
+                });
+                battle = payload.battle;
+                battlesMap.set(bId, battle);
+                boardsByBattle.set(bId, payload.boards);
+                const pMap = new Map<number, PrivateBoardScoreDoc>();
+                for (const ps of payload.privateScores) pMap.set(ps.boardNumber, ps);
+                privateByBattle.set(bId, pMap);
+                newBattlesToCreate.push(payload);
+              }
+
+              const boards = boardsByBattle.get(bId) ?? [];
+              const pMap = privateByBattle.get(bId);
+
+              if (battle.status === 'lineup') {
+                m.status = 'lineup';
+                const schedMs = getMatchScheduledStartMs(m, tournament) || roundStartMs;
+                if (nowMs >= schedMs) {
+                  const cReady =
+                    boards.length === 5 && boards.every((bd) => Boolean(bd.challengerUserId));
+                  const dReady =
+                    boards.length === 5 && boards.every((bd) => Boolean(bd.defenderUserId));
+
+                  if (cReady && dReady) {
+                    const startedAt = new Date(schedMs).toISOString();
+                    const endsAt = new Date(schedMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
+                    battle = {
+                      ...battle,
+                      status: 'active',
+                      startedAt,
+                      endsAt,
+                      expiresAt: endsAt,
+                    };
+                    battlesMap.set(bId, battle);
+                    updatedBattles.set(bId, {
+                      status: 'active',
+                      startedAt,
+                      endsAt,
+                      expiresAt: endsAt,
+                      updatedAt: FieldValue.serverTimestamp(),
+                    });
+                    m.status = 'live';
+                    m.endsAt = endsAt;
+                  } else {
+                    let winnerClanId = '';
+                    let forfeitReason = '';
+                    if (cReady && !dReady) {
+                      winnerClanId = m.clanAId;
+                      forfeitReason = `${m.clanBName} nije popunio svih 5 tabli do početka runde.`;
+                    } else if (!cReady && dReady) {
+                      winnerClanId = m.clanBId;
+                      forfeitReason = `${m.clanAName} nije popunio svih 5 tabli do početka runde.`;
+                    } else {
+                      winnerClanId = resolveHigherSeedClanId(m);
+                      forfeitReason =
+                        'Nijedan klan nije popunio svih 5 tabli do početka runde — prolazi bolje rangirani klan.';
+                    }
+                    const finalizedAt = new Date(nowMs).toISOString();
+                    battle = {
+                      ...battle,
+                      status: 'completed',
+                      winnerClanId,
+                      pointsAwarded: 0,
+                      finalizedAt,
+                      forfeit: true,
+                      forfeitReason,
+                    };
+                    battlesMap.set(bId, battle);
+                    updatedBattles.set(bId, {
+                      status: 'completed',
+                      winnerClanId,
+                      pointsAwarded: 0,
+                      finalizedAt,
+                      forfeit: true,
+                      forfeitReason,
+                      updatedAt: FieldValue.serverTimestamp(),
+                    });
+                    m.status = 'completed';
+                    m.winnerClanId = winnerClanId;
+                    m.forfeit = true;
+                    m.forfeitReason = forfeitReason;
+                    m.scoreA = 0;
+                    m.scoreB = 0;
+                  }
+                }
+              }
+
+              if (battle.status === 'active') {
+                m.status = 'live';
+                m.endsAt = battle.endsAt;
+                m.scoreA = battle.challengerScore;
+                m.scoreB = battle.defenderScore;
+
+                const allResolved =
+                  boards.length === 5 && boards.every((bd) => bd.status === 'resolved');
+                const endsAtMs = getBattleEndsAtMs(battle);
+                if (allResolved || nowMs >= endsAtMs + BATTLE_END_GRACE_MS) {
+                  const resolvedBoards = boards.map((bd) =>
+                    resolveBoardOutcome(bd, battle!.isRivalSimulation, pMap?.get(bd.boardNumber)),
+                  );
+                  roundAwardsToWrite.push(
+                    ...collectResolvedBoardAwards(battle, boards, resolvedBoards),
+                  );
+                  const cClan = clansMap.get(battle.challengerClanId);
+                  const dClan = clansMap.get(battle.defenderClanId);
+                  const summary = computeBattleFinalSummary(
+                    battle,
+                    resolvedBoards,
+                    cClan?.studyYear ?? battle.challengerYear,
+                    dClan?.studyYear ?? battle.defenderYear,
+                  );
+
+                  const isRawDraw =
+                    summary.challengerScore === summary.defenderScore &&
+                    summary.challengerTotalPoints === summary.defenderTotalPoints &&
+                    summary.challengerTotalTimeMs === summary.defenderTotalTimeMs;
+                  const winnerClanId = summary.winnerClanId || resolveHigherSeedClanId(m);
+                  const finalizedAt = new Date(nowMs).toISOString();
+                  const tiebreakReason = isRawDraw
+                    ? 'Nerešeno posle 30 min — prolazi bolje rangirani klan.'
+                    : undefined;
+
+                  for (let i = 0; i < boards.length; i++) {
+                    const prev = boards[i];
+                    const next = resolvedBoards.find((rb) => rb.boardNumber === prev.boardNumber);
+                    if (next && prev.status !== 'resolved') {
+                      updatedBoards.push({ battleId: bId, board: next });
+                    }
+                  }
+
+                  battle = {
+                    ...battle,
+                    challengerScore: summary.challengerScore,
+                    defenderScore: summary.defenderScore,
+                    challengerTotalPoints: summary.challengerTotalPoints,
+                    defenderTotalPoints: summary.defenderTotalPoints,
+                    challengerTotalTimeMs: summary.challengerTotalTimeMs,
+                    defenderTotalTimeMs: summary.defenderTotalTimeMs,
+                    winnerClanId,
+                    pointsAwarded: 0,
+                    status: 'completed',
+                    finalizedAt,
+                    ...(tiebreakReason ? { tiebreakReason } : {}),
+                  };
+                  battlesMap.set(bId, battle);
+                  updatedBattles.set(bId, {
+                    ...(updatedBattles.get(bId) ?? {}),
+                    challengerScore: summary.challengerScore,
+                    defenderScore: summary.defenderScore,
+                    challengerTotalPoints: summary.challengerTotalPoints,
+                    defenderTotalPoints: summary.defenderTotalPoints,
+                    challengerTotalTimeMs: summary.challengerTotalTimeMs,
+                    defenderTotalTimeMs: summary.defenderTotalTimeMs,
+                    winnerClanId,
+                    pointsAwarded: 0,
+                    status: 'completed',
+                    finalizedAt,
+                    ...(tiebreakReason ? { tiebreakReason } : {}),
+                    updatedAt: FieldValue.serverTimestamp(),
+                  });
+                  m.status = 'completed';
+                  m.scoreA = summary.challengerScore;
+                  m.scoreB = summary.defenderScore;
+                  m.winnerClanId = winnerClanId;
+                  if (isRawDraw) m.tiebreakHigherSeed = true;
+                }
+              } else if (battle.status === 'completed' || battle.status === 'expired') {
+                const winnerClanId = battle.winnerClanId || resolveHigherSeedClanId(m);
+                const wasDraw = battle.status === 'expired' || !battle.winnerClanId;
+                if (wasDraw) {
+                  updatedBattles.set(bId, {
+                    status: 'completed',
+                    winnerClanId,
+                    tiebreakReason: 'Nerešeno posle 30 min — prolazi bolje rangirani klan.',
+                    updatedAt: FieldValue.serverTimestamp(),
+                  });
+                  m.tiebreakHigherSeed = true;
+                }
+                m.status = 'completed';
+                m.scoreA = battle.challengerScore;
+                m.scoreB = battle.defenderScore;
+                m.winnerClanId = winnerClanId;
+                if (battle.forfeit) {
+                  m.forfeit = true;
+                  m.forfeitReason = battle.forfeitReason;
+                }
+              }
+            }
+
+            propagateBracketSlots(tournament.matches);
+          }
+
+          // Check tournament completion & award prizes once
+          const fin = tournament.matches.find((m) => m.round === 'final');
+          if (fin && fin.status === 'completed' && fin.winnerClanId) {
+            tournament.championClanId = fin.winnerClanId;
+            const champIsA = fin.clanAId === fin.winnerClanId;
+            const champClan = clansMap.get(fin.winnerClanId);
+            tournament.championClanName =
+              champClan?.name ?? (champIsA ? fin.clanAName : fin.clanBName);
+            const champFacultyId =
+              champClan?.facultyId ??
+              NOVI_SAD_FACULTIES.find(
+                (f) =>
+                  f.shortName.toLowerCase() ===
+                  (champIsA ? fin.clanAFaculty : fin.clanBFaculty).toLowerCase(),
+              )?.id ??
+              '';
+            tournament.championFacultyId = champFacultyId;
+            tournament.championCrest =
+              champClan?.crestConfig ?? (champIsA ? fin.clanACrest : fin.clanBCrest);
+
+            const { runnerUpClanId, prizes } = computePlayoffPrizes(tournament.matches);
+            if (runnerUpClanId) {
+              const runnerClan = clansMap.get(runnerUpClanId);
+              tournament.runnerUpClanId = runnerUpClanId;
+              tournament.runnerUpClanName =
+                runnerClan?.name ??
+                (fin.clanAId === runnerUpClanId ? fin.clanAName : fin.clanBName);
+            }
+
+            if (!tournament.prizesAwarded) {
+              const facultyDeltas = new Map<string, number>();
+              for (const prize of prizes) {
+                const clan = clansMap.get(prize.clanId);
+                if (!clan) continue;
+                const nextPoints = clan.points + prize.pointsDelta;
+                tx.update(db.collection('clans').doc(clan.id), {
+                  points: nextPoints,
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+                facultyDeltas.set(
+                  clan.facultyId,
+                  (facultyDeltas.get(clan.facultyId) ?? 0) + prize.pointsDelta,
+                );
+              }
+
+              const touchedFaculties = new Set<string>(facultyDeltas.keys());
+              if (champFacultyId) touchedFaculties.add(champFacultyId);
+
+              for (const facId of touchedFaculties) {
+                const facData = facultiesMap.get(facId);
+                const delta = facultyDeltas.get(facId) ?? 0;
+                if (facData) {
+                  const facUpdates: Record<string, unknown> = {
+                    totalPoints: (facData.totalPoints ?? 0) + delta,
+                  };
+                  if (facId === champFacultyId) {
+                    facUpdates.topClanId = tournament.championClanId;
+                    facUpdates.topClanName = tournament.championClanName;
+                    facUpdates.currentCrownUntil = schedule.nextLockAtIso;
+                  }
+                  tx.update(db.collection('faculties').doc(facId), facUpdates);
+                } else {
+                  const facMeta = NOVI_SAD_FACULTIES.find((f) => f.id === facId);
+                  if (!facMeta) continue;
+                  tx.set(db.collection('faculties').doc(facId), {
+                    id: facMeta.id,
+                    name: facMeta.name,
+                    shortName: facMeta.shortName,
+                    latitude: facMeta.latitude,
+                    longitude: facMeta.longitude,
+                    address: facMeta.address,
+                    totalPoints: delta,
+                    ...(facId === champFacultyId
+                      ? {
+                          topClanId: tournament.championClanId,
+                          topClanName: tournament.championClanName,
+                          currentCrownUntil: schedule.nextLockAtIso,
+                        }
+                      : {}),
+                  });
+                }
+              }
+
+              tournament.prizesAwarded = true;
+            }
+          }
+
+          tournament.status = deriveTournamentStatus(
+            tournament.matches,
+            tournament.championClanId,
           );
-          if (facMatch) {
-            championFacultyId = facMatch.id;
-            const facRef = db.collection('faculties').doc(facMatch.id);
-            const facSnap = await tx.get(facRef);
-            if (facSnap.exists) {
-              tx.update(facRef, {
-                topClanId: champ.id,
-                topClanName: champ.name,
-                currentCrownUntil: new Date(nowMs + 7 * 86400000).toISOString(),
+
+          const newlyCreatedIds = new Set<string>();
+          for (const item of newBattlesToCreate) {
+            newlyCreatedIds.add(item.battle.id);
+            const patch = updatedBattles.get(item.battle.id);
+            const mergedBattle = patch ? { ...item.battle, ...patch } : item.battle;
+            const bRef = db.collection('clan_battles').doc(item.battle.id);
+            tx.set(bRef, {
+              ...mergedBattle,
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            for (const bd of item.boards) {
+              tx.set(bRef.collection('boards').doc(String(bd.boardNumber)), {
+                ...bd,
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            }
+            for (const ps of item.privateScores) {
+              tx.set(bRef.collection('private_scores').doc(String(ps.boardNumber)), {
+                ...ps,
+                updatedAt: FieldValue.serverTimestamp(),
               });
             }
           }
-        }
 
-        const updated: PlayoffTournamentDoc = {
-          ...tournament,
-          status: nextStatus,
-          championClanId,
-          championClanName,
-          championFacultyId,
-          matches: nextMatches,
-        };
+          for (const [bId, patch] of updatedBattles.entries()) {
+            if (newlyCreatedIds.has(bId)) continue;
+            tx.update(db.collection('clan_battles').doc(bId), patch);
+          }
 
-        tx.update(ref, {
-          status: nextStatus,
-          championClanId,
-          championClanName,
-          championFacultyId,
-          matches: nextMatches,
-          updatedAt: FieldValue.serverTimestamp(),
+          for (const { battleId: bId, board } of updatedBoards) {
+            tx.update(db.collection('clan_battles').doc(bId).collection('boards').doc(String(board.boardNumber)), {
+              challengerPoints: board.challengerPoints,
+              challengerTimeMs: board.challengerTimeMs,
+              defenderPoints: board.defenderPoints,
+              defenderTimeMs: board.defenderTimeMs,
+              winnerSide: board.winnerSide,
+              status: 'resolved',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+
+          writePlayerAwards(tx, roundAwardsToWrite, awardTargets, nowMs);
+
+          const cleanTournament = JSON.parse(JSON.stringify(tournament)) as PlayoffTournamentDoc;
+          tx.set(tournamentRef, {
+            ...cleanTournament,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          return cleanTournament;
         });
+      };
 
-        return updated;
-      });
+      if (nowMs >= thisWeek.lockAtMs) {
+        const synced = await syncWeekInTx(thisWeek, true);
+        return synced ?? buildUpcomingPlayoffShell(thisWeek);
+      }
+
+      // Before Friday 20:00 lock of thisWeek: finish previous week if it exists in Firestore
+      const prevSynced = await syncWeekInTx(prevWeek, false);
+      if (prevSynced && prevSynced.status === 'completed') {
+        return {
+          ...prevSynced,
+          nextWeekId: thisWeek.weekId,
+          nextLockAt: thisWeek.lockAtIso,
+        };
+      }
+
+      return buildUpcomingPlayoffShell(thisWeek);
     },
   };
 }
+
 

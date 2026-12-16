@@ -158,6 +158,14 @@ export interface ClanBattleDoc {
   winnerClanId: string;
   pointsAwarded: number;
   isPlayoff: boolean;
+  playoffId?: string;
+  round?: 'quarterfinal' | 'semifinal' | 'final';
+  matchIndex?: number;
+  playoffChallengerSeed?: number;
+  playoffDefenderSeed?: number;
+  forfeit?: boolean;
+  forfeitReason?: string;
+  tiebreakReason?: string;
   isRivalSimulation: boolean;
   lineupExpiresAt: string;
   startedAt?: string;
@@ -186,30 +194,66 @@ export interface BattleBoardDoc {
   updatedAt?: unknown;
 }
 
+export interface PlayoffParticipantSeed {
+  seed: number;
+  clanId: string;
+  clanName: string;
+  facultyId: string;
+  facultyShortName: string;
+  points: number;
+  memberCount: number;
+  crestConfig: CrestConfig;
+}
+
 export interface PlayoffMatchEntry {
   matchId: string;
   round: 'quarterfinal' | 'semifinal' | 'final';
+  matchIndex?: number;
   windowLabel: string;
   slotLabel: string;
   clanAId: string;
   clanAName: string;
   clanAFaculty: string;
+  clanACrest?: CrestConfig;
+  clanASeed?: number;
   clanBId: string;
   clanBName: string;
   clanBFaculty: string;
+  clanBCrest?: CrestConfig;
+  clanBSeed?: number;
   scoreA: number;
   scoreB: number;
   winnerClanId: string;
-  status: 'scheduled' | 'live' | 'completed';
+  status: 'scheduled' | 'lineup' | 'live' | 'completed';
+  battleId?: string;
+  scheduledStartAt?: string;
+  endsAt?: string;
+  forfeit?: boolean;
+  forfeitReason?: string;
+  bye?: boolean;
+  tiebreakHigherSeed?: boolean;
 }
 
 export interface PlayoffTournamentDoc {
   id: string;
+  weekId?: string;
   weekLabel: string;
-  status: 'upcoming' | 'quarterfinals' | 'semifinals' | 'finals' | 'completed';
+  status: 'upcoming' | 'not_held' | 'quarterfinals' | 'semifinals' | 'finals' | 'completed';
+  lockAt?: string;
+  qfAt?: string;
+  sfAt?: string;
+  finalAt?: string;
+  nextWeekId?: string;
+  nextLockAt?: string;
+  notHeldReason?: string;
+  prizesAwarded?: boolean;
   championClanId: string;
   championClanName: string;
   championFacultyId: string;
+  championCrest?: CrestConfig;
+  runnerUpClanId?: string;
+  runnerUpClanName?: string;
+  participants?: PlayoffParticipantSeed[];
   matches: PlayoffMatchEntry[];
   updatedAt?: unknown;
 }

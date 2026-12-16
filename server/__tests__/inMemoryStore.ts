@@ -7,10 +7,12 @@ import {
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
   getBelgradeDateString,
+  getWeeklyPlayoffSchedule,
   MAX_BOARDS_PER_PLAYER,
   NOVI_SAD_DEPARTMENTS,
   NOVI_SAD_FACULTIES,
   sanitizeCrestConfig,
+  type WeeklyPlayoffSchedule,
 } from '../../shared/noviSadData.ts';
 import type {
   AsocijacijaSetData,
@@ -40,6 +42,17 @@ import {
   computeDeterministicRivalScore,
   generateBattleBoardsSeed,
 } from '../gameEngine.ts';
+import {
+  buildInitialPlayoffTournament,
+  buildPlayoffBattlePayload,
+  buildUpcomingPlayoffShell,
+  computePlayoffPrizes,
+  deriveTournamentStatus,
+  getMatchScheduledStartMs,
+  getPlayoffBattleId,
+  propagateBracketSlots,
+  resolveHigherSeedClanId,
+} from '../playoffLogic.ts';
 import { ASOCIJACIJE_TEST_FIXTURES, SPOJNICE_TEST_FIXTURES } from '../serbianData.ts';
 import {
   type GameSessionDoc,
@@ -61,7 +74,8 @@ export class InMemoryServerStore implements ServerStore {
   battles = new Map<string, ClanBattleDoc>();
   boards = new Map<string, Map<number, BattleBoardDoc>>();
   privateScores = new Map<string, Map<number, PrivateBoardScoreDoc>>();
-  playoff: PlayoffTournamentDoc | null = null;
+  playoffs = new Map<string, PlayoffTournamentDoc>();
+  private syncLock: Promise<void> = Promise.resolve();
 
   // Game content cache backing
   spojniceContent = new Map<string, SpojniceSetData>();
@@ -93,7 +107,7 @@ export class InMemoryServerStore implements ServerStore {
     this.battles.clear();
     this.boards.clear();
     this.privateScores.clear();
-    this.playoff = null;
+    this.playoffs.clear();
     this.cacheInvalidations = 0;
     this.seedDefaultFixtures();
   }
@@ -389,6 +403,9 @@ export class InMemoryServerStore implements ServerStore {
     if (!user) throw new HttpError(403, 'Profil studenta nije pronađen.');
 
     if (battle.status === 'lineup' && nowMs >= getBattleLineupExpiresAtMs(battle)) {
+      if (battle.isPlayoff) {
+        throw new HttpError(400, 'Vreme za biranje tabli za ovu Playoff rundu je isteklo.');
+      }
       battle.status = 'cancelled';
       battle.winnerClanId = '';
       battle.pointsAwarded = 0;
@@ -466,7 +483,7 @@ export class InMemoryServerStore implements ServerStore {
     const allFilled =
       nextBoards.length === 5 &&
       nextBoards.every((b) => Boolean(b.challengerUserId) && Boolean(b.defenderUserId));
-    if (allFilled) {
+    if (allFilled && !battle.isPlayoff) {
       battle.status = 'active';
       battle.startedAt = new Date(nowMs).toISOString();
       battle.endsAt = new Date(nowMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
@@ -489,6 +506,9 @@ export class InMemoryServerStore implements ServerStore {
     if (!user) throw new HttpError(403, 'Profil studenta nije pronađen.');
 
     if (battle.status === 'lineup' && nowMs >= getBattleLineupExpiresAtMs(battle)) {
+      if (battle.isPlayoff) {
+        throw new HttpError(400, 'Vreme za biranje tabli za ovu Playoff rundu je isteklo.');
+      }
       battle.status = 'cancelled';
       battle.winnerClanId = '';
       battle.pointsAwarded = 0;
@@ -561,7 +581,7 @@ export class InMemoryServerStore implements ServerStore {
     }
 
     if (battle.status === 'lineup') {
-      if (nowMs < getBattleLineupExpiresAtMs(battle)) {
+      if (battle.isPlayoff || nowMs < getBattleLineupExpiresAtMs(battle)) {
         return { battle: structuredClone(battle), boards: structuredClone(boardsList), finalized: false };
       }
       battle.status = 'cancelled';
@@ -610,7 +630,7 @@ export class InMemoryServerStore implements ServerStore {
     battle.status = summary.status;
     battle.finalizedAt = finalizedAt;
 
-    if (summary.status === 'completed' && summary.winnerSide !== 'draw') {
+    if (!battle.isPlayoff && summary.status === 'completed' && summary.winnerSide !== 'draw') {
       const challengerWon = summary.winnerSide === 'challenger';
       const winnerClan = challengerWon ? cClan : dClan;
       const loserClan = challengerWon ? dClan : cClan;
@@ -655,11 +675,16 @@ export class InMemoryServerStore implements ServerStore {
     if (!user) throw new HttpError(403, 'Profil studenta nije pronađen.');
 
     if (battle.status === 'lineup') {
-      if (nowMs >= getBattleLineupExpiresAtMs(battle)) {
+      if (!battle.isPlayoff && nowMs >= getBattleLineupExpiresAtMs(battle)) {
         await this.finalizeBattle(battleId, nowMs);
         throw new HttpError(400, 'Vreme za biranje tabli (2 sata) je isteklo. Bitka je otkazana.');
       }
-      throw new HttpError(400, 'Bitka je još u fazi biranja tabli.');
+      throw new HttpError(
+        400,
+        battle.isPlayoff
+          ? 'Playoff meč još nije počeo (kreće u zakazano vreme runde).'
+          : 'Bitka je još u fazi biranja tabli.',
+      );
     }
 
     if (battle.status === 'active' && nowMs >= getBattleEndsAtMs(battle)) {
@@ -822,7 +847,7 @@ export class InMemoryServerStore implements ServerStore {
       throw new HttpError(400, 'Bitka je već završena, istekla ili otkazana.');
     }
     if (battle.status === 'lineup') {
-      if (nowMs >= getBattleLineupExpiresAtMs(battle)) {
+      if (!battle.isPlayoff && nowMs >= getBattleLineupExpiresAtMs(battle)) {
         await this.finalizeBattle(battleId, nowMs);
         throw new HttpError(400, 'Vreme za biranje tabli (2 sata) je isteklo. Bitka je otkazana.');
       }
@@ -979,7 +1004,7 @@ export class InMemoryServerStore implements ServerStore {
       battle.status = summary.status;
       battle.finalizedAt = new Date(nowMs).toISOString();
 
-      if (summary.status === 'completed' && summary.winnerSide !== 'draw') {
+      if (!battle.isPlayoff && summary.status === 'completed' && summary.winnerSide !== 'draw') {
         const cWon = summary.winnerSide === 'challenger';
         const wClan = cWon ? winClan : loseClan;
         const lClan = cWon ? loseClan : winClan;
@@ -1013,24 +1038,300 @@ export class InMemoryServerStore implements ServerStore {
     };
   }
 
-  async ensurePlayoffTournament(): Promise<PlayoffTournamentDoc> {
-    if (!this.playoff) {
-      this.playoff = {
-        id: 'faks_rat_current',
-        weekLabel: 'Subotnji Faks Rat',
-        status: 'quarterfinals',
-        championClanId: '',
-        championClanName: '',
-        championFacultyId: '',
-        matches: [],
-      };
+  private syncWeekSync(
+    schedule: WeeklyPlayoffSchedule,
+    nowMs: number,
+    allowCreate: boolean,
+  ): PlayoffTournamentDoc | null {
+    const existing = this.playoffs.get(schedule.weekId) ?? null;
+    if (!existing && !allowCreate) return null;
+    if (
+      existing &&
+      (existing.status === 'not_held' ||
+        (existing.status === 'completed' && existing.prizesAwarded))
+    ) {
+      return structuredClone(existing);
     }
-    return this.playoff;
+
+    const clanList = Array.from(this.clans.values());
+    const tournament: PlayoffTournamentDoc = existing
+      ? structuredClone(existing)
+      : buildInitialPlayoffTournament(schedule, clanList);
+
+    if (tournament.status === 'not_held') {
+      this.playoffs.set(schedule.weekId, structuredClone(tournament));
+      return structuredClone(tournament);
+    }
+
+    for (const round of ['quarterfinal', 'semifinal', 'final'] as const) {
+      propagateBracketSlots(tournament.matches);
+      const roundStartMs =
+        round === 'quarterfinal'
+          ? schedule.qfAtMs
+          : round === 'semifinal'
+            ? schedule.sfAtMs
+            : schedule.finalAtMs;
+
+      for (const m of tournament.matches) {
+        if (m.round !== round) continue;
+        if (m.status === 'completed') continue;
+        if (!m.clanAId || !m.clanBId) continue;
+
+        const bId = m.battleId || getPlayoffBattleId(schedule.weekId, m.matchId);
+        m.battleId = bId;
+        m.scheduledStartAt = m.scheduledStartAt || new Date(roundStartMs).toISOString();
+
+        let battle = this.battles.get(bId);
+        if (!battle) {
+          const clanA = this.clans.get(m.clanAId);
+          const clanB = this.clans.get(m.clanBId);
+          if (!clanA || !clanB) continue;
+
+          const payload = buildPlayoffBattlePayload({
+            weekId: schedule.weekId,
+            match: m,
+            clanA,
+            clanB,
+            scheduledStartMs: roundStartMs,
+            createdAtMs: nowMs,
+          });
+          this.battles.set(bId, payload.battle);
+          const boardMap = new Map<number, BattleBoardDoc>();
+          for (const bd of payload.boards) boardMap.set(bd.boardNumber, bd);
+          this.boards.set(bId, boardMap);
+          const pMap = new Map<number, PrivateBoardScoreDoc>();
+          for (const ps of payload.privateScores) pMap.set(ps.boardNumber, ps);
+          this.privateScores.set(bId, pMap);
+          battle = payload.battle;
+        }
+
+        const boardMap = this.boards.get(bId)!;
+        const boardsList = Array.from(boardMap.values()).sort(
+          (a, b) => a.boardNumber - b.boardNumber,
+        );
+        const pMap = this.privateScores.get(bId);
+
+        if (battle.status === 'lineup') {
+          m.status = 'lineup';
+          const schedMs = getMatchScheduledStartMs(m, tournament) || roundStartMs;
+          if (nowMs >= schedMs) {
+            const cReady =
+              boardsList.length === 5 && boardsList.every((bd) => Boolean(bd.challengerUserId));
+            const dReady =
+              boardsList.length === 5 && boardsList.every((bd) => Boolean(bd.defenderUserId));
+
+            if (cReady && dReady) {
+              battle.status = 'active';
+              battle.startedAt = new Date(schedMs).toISOString();
+              battle.endsAt = new Date(schedMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
+              battle.expiresAt = battle.endsAt;
+              m.status = 'live';
+              m.endsAt = battle.endsAt;
+            } else {
+              let winnerClanId = '';
+              let forfeitReason = '';
+              if (cReady && !dReady) {
+                winnerClanId = m.clanAId;
+                forfeitReason = `${m.clanBName} nije popunio svih 5 tabli do početka runde.`;
+              } else if (!cReady && dReady) {
+                winnerClanId = m.clanBId;
+                forfeitReason = `${m.clanAName} nije popunio svih 5 tabli do početka runde.`;
+              } else {
+                winnerClanId = resolveHigherSeedClanId(m);
+                forfeitReason =
+                  'Nijedan klan nije popunio svih 5 tabli do početka runde — prolazi bolje rangirani klan.';
+              }
+              battle.status = 'completed';
+              battle.winnerClanId = winnerClanId;
+              battle.pointsAwarded = 0;
+              battle.finalizedAt = new Date(nowMs).toISOString();
+              battle.forfeit = true;
+              battle.forfeitReason = forfeitReason;
+              m.status = 'completed';
+              m.winnerClanId = winnerClanId;
+              m.forfeit = true;
+              m.forfeitReason = forfeitReason;
+              m.scoreA = 0;
+              m.scoreB = 0;
+            }
+          }
+        }
+
+        if (battle.status === 'active') {
+          m.status = 'live';
+          m.endsAt = battle.endsAt;
+          m.scoreA = battle.challengerScore;
+          m.scoreB = battle.defenderScore;
+
+          const allResolved =
+            boardsList.length === 5 && boardsList.every((bd) => bd.status === 'resolved');
+          const endsAtMs = getBattleEndsAtMs(battle);
+          if (allResolved || nowMs >= endsAtMs + BATTLE_END_GRACE_MS) {
+            const resolvedBoards = boardsList.map((bd) =>
+              resolveBoardOutcome(bd, battle!.isRivalSimulation, pMap?.get(bd.boardNumber)),
+            );
+            const awards = collectResolvedBoardAwards(battle, boardsList, resolvedBoards);
+            for (const rb of resolvedBoards) {
+              boardMap.set(rb.boardNumber, rb);
+            }
+            const cClan = this.clans.get(battle.challengerClanId);
+            const dClan = this.clans.get(battle.defenderClanId);
+            const summary = computeBattleFinalSummary(
+              battle,
+              resolvedBoards,
+              cClan?.studyYear ?? battle.challengerYear,
+              dClan?.studyYear ?? battle.defenderYear,
+            );
+            const isRawDraw =
+              summary.challengerScore === summary.defenderScore &&
+              summary.challengerTotalPoints === summary.defenderTotalPoints &&
+              summary.challengerTotalTimeMs === summary.defenderTotalTimeMs;
+            const winnerClanId = summary.winnerClanId || resolveHigherSeedClanId(m);
+
+            battle.challengerScore = summary.challengerScore;
+            battle.defenderScore = summary.defenderScore;
+            battle.challengerTotalPoints = summary.challengerTotalPoints;
+            battle.defenderTotalPoints = summary.defenderTotalPoints;
+            battle.challengerTotalTimeMs = summary.challengerTotalTimeMs;
+            battle.defenderTotalTimeMs = summary.defenderTotalTimeMs;
+            battle.winnerClanId = winnerClanId;
+            battle.pointsAwarded = 0;
+            battle.status = 'completed';
+            battle.finalizedAt = new Date(nowMs).toISOString();
+            if (isRawDraw) {
+              battle.tiebreakReason = 'Nerešeno posle 30 min — prolazi bolje rangirani klan.';
+              m.tiebreakHigherSeed = true;
+            }
+            this.applyPlayerAwards(awards, nowMs);
+
+            m.status = 'completed';
+            m.scoreA = summary.challengerScore;
+            m.scoreB = summary.defenderScore;
+            m.winnerClanId = winnerClanId;
+          }
+        } else if (battle.status === 'completed' || battle.status === 'expired') {
+          const winnerClanId = battle.winnerClanId || resolveHigherSeedClanId(m);
+          if (battle.status === 'expired' || !battle.winnerClanId) {
+            battle.status = 'completed';
+            battle.winnerClanId = winnerClanId;
+            battle.tiebreakReason = 'Nerešeno posle 30 min — prolazi bolje rangirani klan.';
+            m.tiebreakHigherSeed = true;
+          }
+          m.status = 'completed';
+          m.scoreA = battle.challengerScore;
+          m.scoreB = battle.defenderScore;
+          m.winnerClanId = winnerClanId;
+          if (battle.forfeit) {
+            m.forfeit = true;
+            m.forfeitReason = battle.forfeitReason;
+          }
+        }
+      }
+
+      propagateBracketSlots(tournament.matches);
+    }
+
+    const fin = tournament.matches.find((m) => m.round === 'final');
+    if (fin && fin.status === 'completed' && fin.winnerClanId) {
+      tournament.championClanId = fin.winnerClanId;
+      const champClan = this.clans.get(fin.winnerClanId);
+      const champIsA = fin.clanAId === fin.winnerClanId;
+      tournament.championClanName =
+        champClan?.name ?? (champIsA ? fin.clanAName : fin.clanBName);
+      const champFacultyId =
+        champClan?.facultyId ??
+        NOVI_SAD_FACULTIES.find(
+          (f) =>
+            f.shortName.toLowerCase() ===
+            (champIsA ? fin.clanAFaculty : fin.clanBFaculty).toLowerCase(),
+        )?.id ??
+        '';
+      tournament.championFacultyId = champFacultyId;
+      tournament.championCrest =
+        champClan?.crestConfig ?? (champIsA ? fin.clanACrest : fin.clanBCrest);
+
+      const { runnerUpClanId, prizes } = computePlayoffPrizes(tournament.matches);
+      if (runnerUpClanId) {
+        const runnerClan = this.clans.get(runnerUpClanId);
+        tournament.runnerUpClanId = runnerUpClanId;
+        tournament.runnerUpClanName =
+          runnerClan?.name ??
+          (fin.clanAId === runnerUpClanId ? fin.clanAName : fin.clanBName);
+      }
+
+      if (!tournament.prizesAwarded) {
+        const ensureFac = (facId: string): FacultyFirestoreState | null => {
+          const existing = this.faculties.get(facId);
+          if (existing) return existing;
+          const meta = NOVI_SAD_FACULTIES.find((f) => f.id === facId);
+          if (!meta) return null;
+          const created: FacultyFirestoreState = {
+            id: meta.id,
+            name: meta.name,
+            shortName: meta.shortName,
+            latitude: meta.latitude,
+            longitude: meta.longitude,
+            address: meta.address,
+            totalPoints: 0,
+            topClanId: '',
+            topClanName: '',
+            currentCrownUntil: '',
+          };
+          this.faculties.set(facId, created);
+          return created;
+        };
+
+        for (const prize of prizes) {
+          const clan = this.clans.get(prize.clanId);
+          if (!clan) continue;
+          clan.points += prize.pointsDelta;
+          const fac = ensureFac(clan.facultyId);
+          if (fac) fac.totalPoints = (fac.totalPoints ?? 0) + prize.pointsDelta;
+        }
+        if (champFacultyId) {
+          const champFac = ensureFac(champFacultyId);
+          if (champFac) {
+            champFac.topClanId = tournament.championClanId;
+            champFac.topClanName = tournament.championClanName;
+            champFac.currentCrownUntil = schedule.nextLockAtIso;
+          }
+        }
+        tournament.prizesAwarded = true;
+      }
+    }
+
+    tournament.status = deriveTournamentStatus(tournament.matches, tournament.championClanId);
+    this.playoffs.set(schedule.weekId, structuredClone(tournament));
+    return structuredClone(tournament);
   }
 
-  async advancePlayoff(): Promise<PlayoffTournamentDoc> {
-    const t = await this.ensurePlayoffTournament();
-    t.status = 'semifinals';
-    return t;
+  async syncCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc> {
+    const run = async () => {
+      const thisWeek = getWeeklyPlayoffSchedule(nowMs);
+      const prevWeek = getWeeklyPlayoffSchedule(thisWeek.prevWeekRefMs);
+
+      if (nowMs >= thisWeek.lockAtMs) {
+        const synced = this.syncWeekSync(thisWeek, nowMs, true);
+        return synced ?? buildUpcomingPlayoffShell(thisWeek);
+      }
+
+      const prevSynced = this.syncWeekSync(prevWeek, nowMs, false);
+      if (prevSynced && prevSynced.status === 'completed') {
+        return {
+          ...prevSynced,
+          nextWeekId: thisWeek.weekId,
+          nextLockAt: thisWeek.lockAtIso,
+        };
+      }
+
+      return buildUpcomingPlayoffShell(thisWeek);
+    };
+
+    const next = this.syncLock.then(run, run);
+    this.syncLock = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 }

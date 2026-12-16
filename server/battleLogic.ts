@@ -185,6 +185,26 @@ export function computeBattleFinalSummary(
   }
 
   if (winnerSide === 'draw') {
+    if (
+      battle.isPlayoff &&
+      typeof battle.playoffChallengerSeed === 'number' &&
+      typeof battle.playoffDefenderSeed === 'number'
+    ) {
+      const challengerHigher = battle.playoffChallengerSeed <= battle.playoffDefenderSeed;
+      return {
+        challengerScore,
+        defenderScore,
+        challengerTotalPoints,
+        defenderTotalPoints,
+        challengerTotalTimeMs,
+        defenderTotalTimeMs,
+        winnerSide: challengerHigher ? 'challenger' : 'defender',
+        status: 'completed',
+        winnerClanId: challengerHigher ? battle.challengerClanId : battle.defenderClanId,
+        pointsAwarded: 0,
+      };
+    }
+
     return {
       challengerScore,
       defenderScore,
@@ -213,7 +233,7 @@ export function computeBattleFinalSummary(
     winnerSide,
     status: 'completed',
     winnerClanId: challengerWon ? battle.challengerClanId : battle.defenderClanId,
-    pointsAwarded: calculateBattlePoints(winnerYear, loserYear),
+    pointsAwarded: battle.isPlayoff ? 0 : calculateBattlePoints(winnerYear, loserYear),
   };
 }
 
