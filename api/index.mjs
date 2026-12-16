@@ -219,6 +219,12 @@ function calculateBattlePoints(winnerYear, loserYear) {
   const underdogBonus = winnerYear < loserYear ? (loserYear - winnerYear) * 25 : 0;
   return base + underdogBonus;
 }
+var DEFAULT_AVATAR_CONFIG = {
+  avatarId: "coder_wolf",
+  frameId: "iron",
+  bgId: "obsidian",
+  badges: ["Bruco\u0161 Arene"]
+};
 var DEFAULT_GAME_STATS = {
   slagalica: { wins: 0, losses: 0, bestScore: 0, played: 0 },
   moj_broj: { wins: 0, losses: 0, bestScore: 0, played: 0 },
@@ -2507,11 +2513,15 @@ function createFirestoreStore(db) {
           throw new HttpError(400, "ID klana u profilu ne odgovara smeru i godini.");
         }
         const clanRef = db.collection("clans").doc(expectedClanId);
-        const memberRef = clanRef.collection("members").doc(callerUid);
+        const membersColRef = clanRef.collection("members");
+        const memberRef = membersColRef.doc(callerUid);
         const facRef = db.collection("faculties").doc(user.facultyId);
-        const [clanSnap, memberSnap, facSnap] = await Promise.all([
+        const clanUsersQuery = db.collection("users_public").where("clanId", "==", expectedClanId);
+        const [clanSnap, memberSnap, membersSnap, clanUsersSnap, facSnap] = await Promise.all([
           tx.get(clanRef),
           tx.get(memberRef),
+          tx.get(membersColRef),
+          tx.get(clanUsersQuery),
           tx.get(facRef)
         ]);
         if (!facSnap.exists) {
@@ -2532,13 +2542,17 @@ function createFirestoreStore(db) {
             tx.set(facRef, facDoc);
           }
         }
-        if (clanSnap.exists && memberSnap.exists) {
-          const existingClan2 = clanSnap.data();
-          const memberData = memberSnap.data();
-          return { clan: existingClan2, role: memberData.role };
+        const existingMemberUids = new Set(membersSnap.docs.map((d) => d.id));
+        const missingUsers = [];
+        for (const docSnap of clanUsersSnap.docs) {
+          const u = docSnap.data();
+          if (!existingMemberUids.has(u.uid) && u.uid !== callerUid) {
+            missingUsers.push(u);
+          }
         }
         if (!clanSnap.exists) {
           const cleanName = typeof customClanName === "string" && customClanName.trim().length >= 3 ? customClanName.trim().slice(0, 48) : `${dept.shortCode} Legija`;
+          const totalCount = 1 + missingUsers.length;
           const newClan = {
             id: expectedClanId,
             facultyId: user.facultyId,
@@ -2550,7 +2564,7 @@ function createFirestoreStore(db) {
             points: 0,
             wins: 0,
             losses: 0,
-            memberCount: 1,
+            memberCount: totalCount,
             captainId: callerUid,
             isStarterRival: false
           };
@@ -2564,30 +2578,115 @@ function createFirestoreStore(db) {
             username: user.username,
             role: "captain",
             level: user.level ?? 1,
-            avatarConfig: user.avatarConfig,
+            avatarConfig: user.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
             joinedAt: FieldValue.serverTimestamp()
           });
+          for (const extraUser of missingUsers) {
+            tx.set(membersColRef.doc(extraUser.uid), {
+              uid: extraUser.uid,
+              username: extraUser.username,
+              role: "member",
+              level: extraUser.level ?? 1,
+              avatarConfig: extraUser.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+              joinedAt: FieldValue.serverTimestamp()
+            });
+          }
           return { clan: newClan, role: "captain" };
         }
         const existingClan = clanSnap.data();
-        const role = existingClan.captainId === callerUid ? "captain" : "member";
-        const nextCount = (existingClan.memberCount ?? 0) + 1;
-        tx.update(clanRef, {
-          memberCount: nextCount,
-          updatedAt: FieldValue.serverTimestamp()
-        });
-        tx.set(memberRef, {
-          uid: callerUid,
-          username: user.username,
-          role,
-          level: user.level ?? 1,
-          avatarConfig: user.avatarConfig,
-          joinedAt: FieldValue.serverTimestamp()
-        });
-        return {
-          clan: { ...existingClan, memberCount: nextCount },
-          role
-        };
+        const callerRole = existingClan.captainId === callerUid ? "captain" : "member";
+        const callerAdded = !memberSnap.exists;
+        if (callerAdded) {
+          tx.set(memberRef, {
+            uid: callerUid,
+            username: user.username,
+            role: callerRole,
+            level: user.level ?? 1,
+            avatarConfig: user.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+            joinedAt: FieldValue.serverTimestamp()
+          });
+        }
+        for (const extraUser of missingUsers) {
+          tx.set(membersColRef.doc(extraUser.uid), {
+            uid: extraUser.uid,
+            username: extraUser.username,
+            role: existingClan.captainId === extraUser.uid ? "captain" : "member",
+            level: extraUser.level ?? 1,
+            avatarConfig: extraUser.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+            joinedAt: FieldValue.serverTimestamp()
+          });
+        }
+        const actualCount = Math.max(
+          1,
+          existingMemberUids.size + (callerAdded ? 1 : 0) + missingUsers.length
+        );
+        if (callerAdded || missingUsers.length > 0 || existingClan.memberCount !== actualCount) {
+          tx.update(clanRef, {
+            memberCount: actualCount,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return {
+            clan: { ...existingClan, memberCount: actualCount },
+            role: callerRole
+          };
+        }
+        const existingRole = memberSnap.data()?.role ?? callerRole;
+        return { clan: existingClan, role: existingRole };
+      });
+    },
+    async syncClanMembers(clanId) {
+      const cleanId = clanId.trim();
+      if (!cleanId || cleanId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+        throw new HttpError(400, "Neispravan ID klana.");
+      }
+      const clanRef = db.collection("clans").doc(cleanId);
+      const membersColRef = clanRef.collection("members");
+      const usersQuery = db.collection("users_public").where("clanId", "==", cleanId);
+      return db.runTransaction(async (tx) => {
+        const [clanSnap, membersSnap, usersSnap] = await Promise.all([
+          tx.get(clanRef),
+          tx.get(membersColRef),
+          tx.get(usersQuery)
+        ]);
+        if (!clanSnap.exists) {
+          throw new HttpError(404, "Klan nije prona\u0111en.");
+        }
+        let clan = clanSnap.data();
+        const membersList = membersSnap.docs.map(
+          (d) => d.data()
+        );
+        if (clan.isStarterRival) {
+          return { clan, members: membersList };
+        }
+        const existingUids = new Set(membersList.map((m) => m.uid));
+        let added = 0;
+        for (const docSnap of usersSnap.docs) {
+          const u = docSnap.data();
+          if (!u?.uid || existingUids.has(u.uid)) continue;
+          existingUids.add(u.uid);
+          const newMember = {
+            uid: u.uid,
+            username: u.username,
+            role: clan.captainId === u.uid ? "captain" : "member",
+            level: u.level ?? 1,
+            avatarConfig: u.avatarConfig ?? DEFAULT_AVATAR_CONFIG
+          };
+          tx.set(membersColRef.doc(u.uid), {
+            ...newMember,
+            joinedAt: FieldValue.serverTimestamp()
+          });
+          membersList.push(newMember);
+          added += 1;
+        }
+        const actualCount = Math.max(1, membersList.length);
+        if (added > 0 || membersList.length > 0 && clan.memberCount !== actualCount) {
+          tx.update(clanRef, {
+            memberCount: actualCount,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          clan = { ...clan, memberCount: actualCount };
+        }
+        return { clan, members: membersList };
       });
     },
     async createBattle({ callerUid, defenderClanId }, nowMs) {
@@ -4398,6 +4497,19 @@ function createApiApp(options) {
       res.json(result);
     } catch (err) {
       sendError(res, err, "Gre\u0161ka pri u\u010Dlanjenju u klan.");
+    }
+  });
+  app.post("/api/clan/sync-members", requireAuth, async (req, res) => {
+    const clanId = typeof req.body?.clanId === "string" ? req.body.clanId.trim() : "";
+    if (!clanId || clanId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(clanId)) {
+      res.status(400).json({ error: "Neispravan ID klana." });
+      return;
+    }
+    try {
+      const result = await options.store.syncClanMembers(clanId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri sinhronizaciji \u010Dlanova klana.");
     }
   });
   app.post("/api/battle/create", requireAuth, async (req, res) => {

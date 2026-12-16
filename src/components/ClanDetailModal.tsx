@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
@@ -30,6 +30,7 @@ import {
   sendFriendRequest,
   subscribeClan,
   subscribeMyFriendships,
+  syncClanMembersOnServer,
 } from '../services/firestoreService';
 import {
   formatFriendActionError,
@@ -43,6 +44,7 @@ interface Props {
   userProfile: UserProfilePublic | null;
   isAuthenticated: boolean;
   onChallengeClan: (defenderClan: ClanDoc) => void;
+  onClanSynced?: (clan: ClanDoc) => void;
   onClose: () => void;
 }
 
@@ -59,6 +61,7 @@ export function ClanDetailModal({
   userProfile,
   isAuthenticated,
   onChallengeClan,
+  onClanSynced,
   onClose,
 }: Props) {
   const [liveClan, setLiveClan] = useState<ClanDoc>(initialClan);
@@ -69,6 +72,8 @@ export function ClanDetailModal({
   const [selectedMember, setSelectedMember] = useState<ClanMemberDoc | null>(null);
   const [friendActionLoading, setFriendActionLoading] = useState(false);
   const [friendError, setFriendError] = useState<string | null>(null);
+  const onClanSyncedRef = useRef(onClanSynced);
+  onClanSyncedRef.current = onClanSynced;
 
   const myUid = userProfile?.uid ?? null;
 
@@ -119,14 +124,25 @@ export function ClanDetailModal({
     let cancelled = false;
     setLoadingDetails(true);
     Promise.all([
+      initialClan.isStarterRival
+        ? Promise.resolve(null)
+        : syncClanMembersOnServer(initialClan.id).catch(() => null),
       fetchClanMembers(initialClan.id).catch(() => [] as ClanMemberDoc[]),
       fetchClanRecentBattles(initialClan.id, initialClan.facultyId).catch(
         () => [] as ClanBattleDoc[],
       ),
     ])
-      .then(([m, b]) => {
+      .then(([synced, m, b]) => {
         if (cancelled) return;
-        const sortedMembers = [...m].sort((a, bMem) => {
+        const resolvedMembers =
+          synced && synced.members.length >= m.length ? synced.members : m;
+        if (synced?.clan) {
+          setLiveClan(synced.clan);
+          if (synced.clan.memberCount !== initialClan.memberCount) {
+            onClanSyncedRef.current?.(synced.clan);
+          }
+        }
+        const sortedMembers = [...resolvedMembers].sort((a, bMem) => {
           if (a.role !== bMem.role) return a.role === 'captain' ? -1 : 1;
           return (bMem.level ?? 1) - (a.level ?? 1);
         });
@@ -140,7 +156,7 @@ export function ClanDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [initialClan.id, initialClan.facultyId, isAuthenticated]);
+  }, [initialClan.id, initialClan.facultyId, initialClan.isStarterRival, isAuthenticated]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

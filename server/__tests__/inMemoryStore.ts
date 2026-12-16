@@ -4,6 +4,7 @@ import {
   BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
+  DEFAULT_AVATAR_CONFIG,
   DEFAULT_GAME_STATS,
   formatClanSubtitle,
   getBelgradeDateString,
@@ -20,6 +21,7 @@ import type {
   BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
+  ClanMemberDoc,
   CrestConfig,
   FacultyFirestoreState,
   MiniGameType,
@@ -190,10 +192,9 @@ export class InMemoryServerStore implements ServerStore {
       this.clanMembers.set(expectedClanId, members);
     }
     const existingClan = this.clans.get(expectedClanId);
-    const existingMember = members.get(params.callerUid);
-    if (existingClan && existingMember) {
-      return { clan: existingClan, role: existingMember.role };
-    }
+    const missingUsers = Array.from(this.users.values()).filter(
+      (u) => u.clanId === expectedClanId && !members!.has(u.uid) && u.uid !== params.callerUid,
+    );
 
     if (!existingClan) {
       const cleanName =
@@ -211,7 +212,7 @@ export class InMemoryServerStore implements ServerStore {
         points: 0,
         wins: 0,
         losses: 0,
-        memberCount: 1,
+        memberCount: 1 + missingUsers.length,
         captainId: params.callerUid,
         isStarterRival: false,
       };
@@ -221,18 +222,93 @@ export class InMemoryServerStore implements ServerStore {
         username: user.username,
         role: 'captain',
       });
-      return { clan: newClan, role: 'captain' as const };
+      for (const extraUser of missingUsers) {
+        members.set(extraUser.uid, {
+          uid: extraUser.uid,
+          username: extraUser.username,
+          role: 'member',
+        });
+      }
+      return { clan: structuredClone(newClan), role: 'captain' as const };
     }
 
     const role: 'captain' | 'member' =
       existingClan.captainId === params.callerUid ? 'captain' : 'member';
-    existingClan.memberCount += 1;
-    members.set(params.callerUid, {
-      uid: params.callerUid,
-      username: user.username,
-      role,
+    const callerAdded = !members.has(params.callerUid);
+    if (callerAdded) {
+      members.set(params.callerUid, {
+        uid: params.callerUid,
+        username: user.username,
+        role,
+      });
+    }
+    for (const extraUser of missingUsers) {
+      members.set(extraUser.uid, {
+        uid: extraUser.uid,
+        username: extraUser.username,
+        role: existingClan.captainId === extraUser.uid ? 'captain' : 'member',
+      });
+    }
+
+    const actualCount = Math.max(1, members.size);
+    if (callerAdded || missingUsers.length > 0 || existingClan.memberCount !== actualCount) {
+      existingClan.memberCount = actualCount;
+    }
+
+    const existingMember = members.get(params.callerUid);
+    return {
+      clan: structuredClone(existingClan),
+      role: existingMember?.role ?? role,
+    };
+  }
+
+  async syncClanMembers(clanId: string): Promise<{ clan: ClanDoc; members: ClanMemberDoc[] }> {
+    const cleanId = clanId.trim();
+    if (!cleanId || cleanId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+      throw new HttpError(400, 'Neispravan ID klana.');
+    }
+    const clan = this.clans.get(cleanId);
+    if (!clan) {
+      throw new HttpError(404, 'Klan nije pronađen.');
+    }
+    let members = this.clanMembers.get(cleanId);
+    if (!members) {
+      members = new Map();
+      this.clanMembers.set(cleanId, members);
+    }
+
+    if (!clan.isStarterRival) {
+      let added = 0;
+      for (const u of this.users.values()) {
+        if (u.clanId !== cleanId || members.has(u.uid)) continue;
+        members.set(u.uid, {
+          uid: u.uid,
+          username: u.username,
+          role: clan.captainId === u.uid ? 'captain' : 'member',
+        });
+        added += 1;
+      }
+      const actualCount = Math.max(1, members.size);
+      if (added > 0 || (members.size > 0 && clan.memberCount !== actualCount)) {
+        clan.memberCount = actualCount;
+      }
+    }
+
+    const membersList: ClanMemberDoc[] = Array.from(members.values()).map((m) => {
+      const profile = this.users.get(m.uid);
+      return {
+        uid: m.uid,
+        username: profile?.username ?? m.username,
+        role: m.role,
+        level: profile?.level ?? 1,
+        avatarConfig: profile?.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+      };
     });
-    return { clan: structuredClone(existingClan), role };
+
+    return {
+      clan: structuredClone(clan),
+      members: membersList,
+    };
   }
 
   async createBattle(

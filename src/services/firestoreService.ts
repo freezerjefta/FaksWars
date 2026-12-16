@@ -80,63 +80,70 @@ export async function completeStudentOnboarding(
   const cleanUsername = input.username.trim();
   const usernameLower = cleanUsername.toLowerCase();
 
-  // Verify username availability
-  const usernameRef = doc(db, 'usernames', usernameLower);
-  const usernameSnap = await getDoc(usernameRef);
-  if (usernameSnap.exists()) {
-    throw new Error('Ovo korisničko ime je već zauzeto.');
-  }
+  const existingOwnSnap = await getDoc(doc(db, 'users_public', user.uid)).catch(() => null);
+  let publicProfile: UserProfilePublic;
 
-  const dept = NOVI_SAD_DEPARTMENTS.find(
-    (d) => d.id === input.departmentId && d.facultyId === input.facultyId,
-  );
-  if (!dept) {
-    throw new Error('Izabrani smer ne pripada izabranom fakultetu.');
-  }
+  if (existingOwnSnap?.exists()) {
+    publicProfile = existingOwnSnap.data() as UserProfilePublic;
+  } else {
+    // Verify username availability
+    const usernameRef = doc(db, 'usernames', usernameLower);
+    const usernameSnap = await getDoc(usernameRef);
+    if (usernameSnap.exists()) {
+      throw new Error('Ovo korisničko ime je već zauzeto.');
+    }
 
-  const clanId = getDeterministicClanId(dept.id, input.studyYear);
-  const today = getBelgradeDateString();
-  const semesterLockedUntil = '2027-02-15T23:59:59Z';
+    const dept = NOVI_SAD_DEPARTMENTS.find(
+      (d) => d.id === input.departmentId && d.facultyId === input.facultyId,
+    );
+    if (!dept) {
+      throw new Error('Izabrani smer ne pripada izabranom fakultetu.');
+    }
 
-  const publicProfile: UserProfilePublic = {
-    uid: user.uid,
-    username: cleanUsername,
-    usernameLower,
-    facultyId: input.facultyId,
-    departmentId: dept.id,
-    studyYear: input.studyYear,
-    clanId,
-    semesterLockedUntil,
-    level: 1,
-    xp: 0,
-    streakDays: 0,
-    lastActiveDate: today,
-    avatarConfig: DEFAULT_AVATAR_CONFIG,
-    gameStats: DEFAULT_GAME_STATS,
-    achievements: [],
-  };
+    const clanId = getDeterministicClanId(dept.id, input.studyYear);
+    const today = getBelgradeDateString();
+    const semesterLockedUntil = '2027-02-15T23:59:59Z';
 
-  try {
-    const batch = writeBatch(db);
-    batch.set(usernameRef, {
+    publicProfile = {
       uid: user.uid,
       username: cleanUsername,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users_private', user.uid), {
-      uid: user.uid,
-      email: user.email || `${user.uid}@student.uns.ac.rs`,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'users_public', user.uid), {
-      ...publicProfile,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `onboarding/${user.uid}`);
+      usernameLower,
+      facultyId: input.facultyId,
+      departmentId: dept.id,
+      studyYear: input.studyYear,
+      clanId,
+      semesterLockedUntil,
+      level: 1,
+      xp: 0,
+      streakDays: 0,
+      lastActiveDate: today,
+      avatarConfig: DEFAULT_AVATAR_CONFIG,
+      gameStats: DEFAULT_GAME_STATS,
+      achievements: [],
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(usernameRef, {
+        uid: user.uid,
+        username: cleanUsername,
+        createdAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users_private', user.uid), {
+        uid: user.uid,
+        email: user.email || `${user.uid}@student.uns.ac.rs`,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users_public', user.uid), {
+        ...publicProfile,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `onboarding/${user.uid}`);
+    }
   }
 
   const { clan } = await apiFetch<{ clan: ClanDoc; role: 'captain' | 'member' }>('/api/clan/join', {
@@ -175,6 +182,20 @@ export async function joinMyClanOnServer(): Promise<{ clan: ClanDoc; role: 'capt
   return apiFetch<{ clan: ClanDoc; role: 'captain' | 'member' }>('/api/clan/join', {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+}
+
+export async function hasMyClanMemberRecord(clanId: string, uid: string): Promise<boolean> {
+  const snap = await getDoc(doc(db, 'clans', clanId, 'members', uid));
+  return snap.exists();
+}
+
+export async function syncClanMembersOnServer(
+  clanId: string,
+): Promise<{ clan: ClanDoc; members: ClanMemberDoc[] }> {
+  return apiFetch<{ clan: ClanDoc; members: ClanMemberDoc[] }>('/api/clan/sync-members', {
+    method: 'POST',
+    body: JSON.stringify({ clanId }),
   });
 }
 

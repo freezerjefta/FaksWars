@@ -46,6 +46,7 @@ import {
   fetchCurrentPlayoffTournament,
   fetchMyFriendships,
   getUserProfile,
+  hasMyClanMemberRecord,
   joinMyClanOnServer,
   subscribeClan,
   subscribeFacultyBattles,
@@ -159,7 +160,10 @@ export default function App() {
         if (!userClan) {
           userClan = await fetchClanById(userProfile.clanId).catch(() => null);
         }
-        if (!userClan) {
+        const hasMemberRecord = userClan
+          ? await hasMyClanMemberRecord(userProfile.clanId, userProfile.uid).catch(() => true)
+          : false;
+        if (!userClan || !hasMemberRecord) {
           try {
             const joined = await joinMyClanOnServer();
             userClan = joined.clan;
@@ -174,8 +178,11 @@ export default function App() {
         } else {
           setClanSyncError('');
         }
-        if (userClan && !mergedClans.some((c) => c.id === userClan.id)) {
-          mergedClans = [userClan, ...mergedClans];
+        if (userClan) {
+          const confirmedClan = userClan;
+          mergedClans = mergedClans.some((c) => c.id === confirmedClan.id)
+            ? mergedClans.map((c) => (c.id === confirmedClan.id ? confirmedClan : c))
+            : [confirmedClan, ...mergedClans];
         }
       } else {
         setClanSyncError('');
@@ -745,6 +752,13 @@ export default function App() {
           userProfile={profile}
           isAuthenticated={Boolean(firebaseUser)}
           onChallengeClan={handleChallengeFromMap}
+          onClanSynced={(syncedClan) => {
+            setClans((prev) =>
+              prev.some((c) => c.id === syncedClan.id)
+                ? prev.map((c) => (c.id === syncedClan.id ? syncedClan : c))
+                : [syncedClan, ...prev],
+            );
+          }}
           onClose={() => setInspectedClan(null)}
         />
       )}

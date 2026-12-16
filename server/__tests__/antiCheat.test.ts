@@ -1741,4 +1741,82 @@ describe('Anti-cheat HTTP API enforcement', () => {
       else process.env.NODE_ENV = prevNodeEnv;
     }
   });
+
+  it('reconciles users_public members missing from clans/{id}/members via /api/clan/sync-members', async () => {
+    const clanId = 'ftn_aui_y1';
+    store.clans.set(clanId, {
+      id: clanId,
+      facultyId: 'ftn',
+      departmentId: 'ftn_aui',
+      departmentName: 'Animacija u inženjerstvu',
+      studyYear: 1,
+      name: 'AUI Legija',
+      crestConfig: {
+        shield: 'classic',
+        primaryColor: '#9E2A2B',
+        secondaryColor: '#D99B26',
+        borderColor: '#2A1D12',
+        pattern: 'solid',
+        finish: 'matte',
+        emblem: 'code',
+      },
+      points: 0,
+      wins: 0,
+      losses: 0,
+      memberCount: 1,
+      captainId: 'u_aui_1',
+      isStarterRival: false,
+    });
+    store.clanMembers.set(
+      clanId,
+      new Map([['u_aui_1', { uid: 'u_aui_1', username: 'aui_kapiten', role: 'captain' }]]),
+    );
+    store.users.set('u_aui_1', {
+      uid: 'u_aui_1',
+      username: 'aui_kapiten',
+      usernameLower: 'aui_kapiten',
+      facultyId: 'ftn',
+      departmentId: 'ftn_aui',
+      studyYear: 1,
+      clanId,
+      semesterLockedUntil: '2027-02-15T23:59:59Z',
+      level: 2,
+      xp: 120,
+      streakDays: 1,
+      lastActiveDate: '2026-12-16',
+      avatarConfig: { avatarId: 'bot', frameId: 'iron', bgId: 'obsidian', badges: [] },
+      gameStats: DEFAULT_GAME_STATS,
+      achievements: [],
+    });
+    // Simulate second player who completed onboarding batch write, while /api/clan/join failed
+    store.users.set('u_aui_2', {
+      uid: 'u_aui_2',
+      username: 'aui_clan2',
+      usernameLower: 'aui_clan2',
+      facultyId: 'ftn',
+      departmentId: 'ftn_aui',
+      studyYear: 1,
+      clanId,
+      semesterLockedUntil: '2027-02-15T23:59:59Z',
+      level: 1,
+      xp: 0,
+      streakDays: 0,
+      lastActiveDate: '2026-12-16',
+      avatarConfig: { avatarId: 'bot', frameId: 'iron', bgId: 'obsidian', badges: [] },
+      gameStats: DEFAULT_GAME_STATS,
+      achievements: [],
+    });
+
+    const syncRes = await api('/api/clan/sync-members', {
+      token: 'token_p1',
+      body: { clanId },
+    });
+    expect(syncRes.status).toBe(200);
+    const body = syncRes.data as {
+      clan: { memberCount: number };
+      members: Array<{ uid: string; username: string; role: string }>;
+    };
+    expect(body.clan.memberCount).toBe(2);
+    expect(body.members.map((m) => m.uid).sort()).toEqual(['u_aui_1', 'u_aui_2']);
+  });
 });

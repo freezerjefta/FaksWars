@@ -11,6 +11,7 @@ import {
   BATTLE_END_GRACE_MS,
   BATTLE_LINEUP_DURATION_MS,
   BATTLE_MIN_START_REMAINING_MS,
+  DEFAULT_AVATAR_CONFIG,
   formatClanSubtitle,
   getBelgradeDateString,
   getWeeklyPlayoffSchedule,
@@ -25,6 +26,7 @@ import type {
   BattleLineupSlot,
   ClanBattleDoc,
   ClanDoc,
+  ClanMemberDoc,
   CrestConfig,
   FacultyFirestoreState,
   MiniGameType,
@@ -247,6 +249,8 @@ export interface ServerStore {
     nowMs: number,
   ): Promise<{ clan: ClanDoc; role: 'captain' | 'member' }>;
 
+  syncClanMembers(clanId: string): Promise<{ clan: ClanDoc; members: ClanMemberDoc[] }>;
+
   createBattle(
     params: {
       callerUid: string;
@@ -365,12 +369,18 @@ export function createFirestoreStore(db: Firestore): ServerStore {
         }
 
         const clanRef = db.collection('clans').doc(expectedClanId);
-        const memberRef = clanRef.collection('members').doc(callerUid);
+        const membersColRef = clanRef.collection('members');
+        const memberRef = membersColRef.doc(callerUid);
         const facRef = db.collection('faculties').doc(user.facultyId);
+        const clanUsersQuery = db
+          .collection('users_public')
+          .where('clanId', '==', expectedClanId);
 
-        const [clanSnap, memberSnap, facSnap] = await Promise.all([
+        const [clanSnap, memberSnap, membersSnap, clanUsersSnap, facSnap] = await Promise.all([
           tx.get(clanRef),
           tx.get(memberRef),
+          tx.get(membersColRef),
+          tx.get(clanUsersQuery),
           tx.get(facRef),
         ]);
 
@@ -393,10 +403,13 @@ export function createFirestoreStore(db: Firestore): ServerStore {
           }
         }
 
-        if (clanSnap.exists && memberSnap.exists) {
-          const existingClan = clanSnap.data() as ClanDoc;
-          const memberData = memberSnap.data() as { role: 'captain' | 'member' };
-          return { clan: existingClan, role: memberData.role };
+        const existingMemberUids = new Set(membersSnap.docs.map((d) => d.id));
+        const missingUsers: UserProfilePublic[] = [];
+        for (const docSnap of clanUsersSnap.docs) {
+          const u = docSnap.data() as UserProfilePublic;
+          if (!existingMemberUids.has(u.uid) && u.uid !== callerUid) {
+            missingUsers.push(u);
+          }
         }
 
         if (!clanSnap.exists) {
@@ -405,6 +418,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
               ? customClanName.trim().slice(0, 48)
               : `${dept.shortCode} Legija`;
 
+          const totalCount = 1 + missingUsers.length;
           const newClan: ClanDoc = {
             id: expectedClanId,
             facultyId: user.facultyId,
@@ -416,7 +430,7 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             points: 0,
             wins: 0,
             losses: 0,
-            memberCount: 1,
+            memberCount: totalCount,
             captainId: callerUid,
             isStarterRival: false,
           };
@@ -431,34 +445,132 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             username: user.username,
             role: 'captain',
             level: user.level ?? 1,
-            avatarConfig: user.avatarConfig,
+            avatarConfig: user.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
             joinedAt: FieldValue.serverTimestamp(),
           });
+          for (const extraUser of missingUsers) {
+            tx.set(membersColRef.doc(extraUser.uid), {
+              uid: extraUser.uid,
+              username: extraUser.username,
+              role: 'member',
+              level: extraUser.level ?? 1,
+              avatarConfig: extraUser.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+              joinedAt: FieldValue.serverTimestamp(),
+            });
+          }
           return { clan: newClan, role: 'captain' };
         }
 
         const existingClan = clanSnap.data() as ClanDoc;
-        const role: 'captain' | 'member' =
+        const callerRole: 'captain' | 'member' =
           existingClan.captainId === callerUid ? 'captain' : 'member';
-        const nextCount = (existingClan.memberCount ?? 0) + 1;
+        const callerAdded = !memberSnap.exists;
 
-        tx.update(clanRef, {
-          memberCount: nextCount,
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-        tx.set(memberRef, {
-          uid: callerUid,
-          username: user.username,
-          role,
-          level: user.level ?? 1,
-          avatarConfig: user.avatarConfig,
-          joinedAt: FieldValue.serverTimestamp(),
-        });
+        if (callerAdded) {
+          tx.set(memberRef, {
+            uid: callerUid,
+            username: user.username,
+            role: callerRole,
+            level: user.level ?? 1,
+            avatarConfig: user.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+            joinedAt: FieldValue.serverTimestamp(),
+          });
+        }
 
-        return {
-          clan: { ...existingClan, memberCount: nextCount },
-          role,
-        };
+        for (const extraUser of missingUsers) {
+          tx.set(membersColRef.doc(extraUser.uid), {
+            uid: extraUser.uid,
+            username: extraUser.username,
+            role: existingClan.captainId === extraUser.uid ? 'captain' : 'member',
+            level: extraUser.level ?? 1,
+            avatarConfig: extraUser.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+            joinedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        const actualCount = Math.max(
+          1,
+          existingMemberUids.size + (callerAdded ? 1 : 0) + missingUsers.length,
+        );
+        if (callerAdded || missingUsers.length > 0 || existingClan.memberCount !== actualCount) {
+          tx.update(clanRef, {
+            memberCount: actualCount,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return {
+            clan: { ...existingClan, memberCount: actualCount },
+            role: callerRole,
+          };
+        }
+
+        const existingRole =
+          (memberSnap.data() as { role?: 'captain' | 'member' } | undefined)?.role ?? callerRole;
+        return { clan: existingClan, role: existingRole };
+      });
+    },
+
+    async syncClanMembers(clanId) {
+      const cleanId = clanId.trim();
+      if (!cleanId || cleanId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(cleanId)) {
+        throw new HttpError(400, 'Neispravan ID klana.');
+      }
+
+      const clanRef = db.collection('clans').doc(cleanId);
+      const membersColRef = clanRef.collection('members');
+      const usersQuery = db.collection('users_public').where('clanId', '==', cleanId);
+
+      return db.runTransaction(async (tx) => {
+        const [clanSnap, membersSnap, usersSnap] = await Promise.all([
+          tx.get(clanRef),
+          tx.get(membersColRef),
+          tx.get(usersQuery),
+        ]);
+
+        if (!clanSnap.exists) {
+          throw new HttpError(404, 'Klan nije pronađen.');
+        }
+
+        let clan = clanSnap.data() as ClanDoc;
+        const membersList: ClanMemberDoc[] = membersSnap.docs.map(
+          (d) => d.data() as ClanMemberDoc,
+        );
+
+        if (clan.isStarterRival) {
+          return { clan, members: membersList };
+        }
+
+        const existingUids = new Set(membersList.map((m) => m.uid));
+        let added = 0;
+
+        for (const docSnap of usersSnap.docs) {
+          const u = docSnap.data() as UserProfilePublic;
+          if (!u?.uid || existingUids.has(u.uid)) continue;
+          existingUids.add(u.uid);
+          const newMember: ClanMemberDoc = {
+            uid: u.uid,
+            username: u.username,
+            role: clan.captainId === u.uid ? 'captain' : 'member',
+            level: u.level ?? 1,
+            avatarConfig: u.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+          };
+          tx.set(membersColRef.doc(u.uid), {
+            ...newMember,
+            joinedAt: FieldValue.serverTimestamp(),
+          });
+          membersList.push(newMember);
+          added += 1;
+        }
+
+        const actualCount = Math.max(1, membersList.length);
+        if (added > 0 || (membersList.length > 0 && clan.memberCount !== actualCount)) {
+          tx.update(clanRef, {
+            memberCount: actualCount,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          clan = { ...clan, memberCount: actualCount };
+        }
+
+        return { clan, members: membersList };
       });
     },
 

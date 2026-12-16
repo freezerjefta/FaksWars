@@ -270,6 +270,20 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     }
   });
 
+  app.post('/api/clan/sync-members', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const clanId = typeof req.body?.clanId === 'string' ? req.body.clanId.trim() : '';
+    if (!clanId || clanId.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(clanId)) {
+      res.status(400).json({ error: 'Neispravan ID klana.' });
+      return;
+    }
+    try {
+      const result = await options.store.syncClanMembers(clanId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri sinhronizaciji članova klana.');
+    }
+  });
+
   // -------------------------------------------------------------------------
   // BATTLE & PLAYOFF ROUTES (All battle creation, lineup & scoring server-side)
   // -------------------------------------------------------------------------
