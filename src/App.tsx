@@ -50,6 +50,7 @@ import {
   joinMyClanOnServer,
   subscribeClan,
   subscribeFacultyBattles,
+  subscribeMyFriendships,
   subscribePlayoffTournament,
   syncCurrentPlayoffTournament,
   updateClanIdentity,
@@ -300,9 +301,14 @@ export default function App() {
       });
     });
 
+    const unsubFriendships = subscribeMyFriendships(profile.uid, (liveFriendships) => {
+      setFriendships(liveFriendships);
+    });
+
     return () => {
       unsubBattles();
       unsubClan();
+      unsubFriendships();
     };
   }, [firebaseUser, profile?.uid, profile?.facultyId, profile?.clanId]);
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Award,
   Check,
@@ -59,8 +59,65 @@ export function ProfileAndFriendsView({
   const [searchResults, setSearchResults] = useState<UserProfilePublic[]>([]);
   const [searching, setSearching] = useState(false);
   const [friendProfiles, setFriendProfiles] = useState<Record<string, UserProfilePublic>>({});
+  const [loadingFriendUids, setLoadingFriendUids] = useState<Record<string, boolean>>({});
+  const requestedFriendUidsRef = useRef<Set<string>>(new Set());
   const [inspectedFriend, setInspectedFriend] = useState<UserProfilePublic | null>(null);
   const [feedback, setFeedback] = useState('');
+
+  useEffect(() => {
+    const targetUids = Array.from(
+      new Set(
+        friendships
+          .map((f) => f.participants.find((id) => id !== profile.uid) ?? '')
+          .filter((uid) => uid.length > 0 && !requestedFriendUidsRef.current.has(uid)),
+      ),
+    );
+    if (targetUids.length === 0) return;
+
+    let cancelled = false;
+    for (const uid of targetUids) {
+      requestedFriendUidsRef.current.add(uid);
+    }
+    setLoadingFriendUids((prev) => {
+      const next = { ...prev };
+      for (const uid of targetUids) next[uid] = true;
+      return next;
+    });
+
+    Promise.all(
+      targetUids.map(async (uid) => {
+        const fetched = await getUserProfile(uid).catch(() => null);
+        return { uid, fetched };
+      }),
+    )
+      .then((results) => {
+        if (cancelled) {
+          for (const uid of targetUids) {
+            requestedFriendUidsRef.current.delete(uid);
+          }
+          return;
+        }
+        setFriendProfiles((prev) => {
+          const next = { ...prev };
+          for (const { uid, fetched } of results) {
+            if (fetched) next[uid] = fetched;
+          }
+          return next;
+        });
+      })
+      .finally(() => {
+        if (cancelled) return;
+        setLoadingFriendUids((prev) => {
+          const next = { ...prev };
+          for (const uid of targetUids) delete next[uid];
+          return next;
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [friendships, profile.uid]);
 
   const fac = NOVI_SAD_FACULTIES.find((f) => f.id === profile.facultyId);
   const xpIntoLevel = profile.xp % 150;
@@ -414,7 +471,8 @@ export function ProfileAndFriendsView({
                     onClick={() => handleInspect(req.requesterId)}
                     className="text-xs text-[#2A1D12] font-medium hover:underline text-left truncate"
                   >
-                    {friendProfiles[req.requesterId]?.username || `Student (${req.requesterId.slice(0, 6)})`}
+                    {friendProfiles[req.requesterId]?.username ||
+                      (loadingFriendUids[req.requesterId] ? 'Učitavanje...' : 'Nepoznat korisnik')}
                   </button>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -458,6 +516,7 @@ export function ProfileAndFriendsView({
               acceptedFriends.map((f) => {
                 const otherUid = f.participants.find((id) => id !== profile.uid) ?? '';
                 const cached = friendProfiles[otherUid];
+                const isLoadingFriend = Boolean(loadingFriendUids[otherUid]);
                 return (
                   <div
                     key={f.id}
@@ -468,9 +527,13 @@ export function ProfileAndFriendsView({
                       onClick={() => handleInspect(otherUid)}
                       className="flex items-center gap-2.5 text-left min-w-0 flex-1"
                     >
-                      <UserCheck className="w-4 h-4 text-[#285E3A] shrink-0" />
+                      {cached ? (
+                        <AvatarBadge config={cached.avatarConfig} username={cached.username} size="sm" />
+                      ) : (
+                        <UserCheck className="w-4 h-4 text-[#285E3A] shrink-0" />
+                      )}
                       <span className="text-sm font-medium text-[#2A1D12] truncate">
-                        {cached?.username || `Pregledaj prijatelja (${otherUid.slice(0, 6)})`}
+                        {cached?.username || (isLoadingFriend ? 'Učitavanje...' : 'Nepoznat korisnik')}
                       </span>
                     </button>
                     <button
