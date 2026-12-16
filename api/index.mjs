@@ -332,6 +332,7 @@ var PLAYOFF_SCHEDULE = {
 var PLAYOFF_MIN_CLAN_MEMBERS = 5;
 var PLAYOFF_MAX_CLANS = 8;
 var PLAYOFF_MIN_CLANS = 2;
+var PLAYOFF_MIN_LINEUP_MS = 10 * 60 * 1e3;
 var PLAYOFF_PRIZES = {
   winner: 100,
   runnerUp: 40,
@@ -466,6 +467,20 @@ function getPlayoffRoundWindowLabel(round) {
     return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.sfHour, PLAYOFF_SCHEDULE.sfMinute)}`;
   }
   return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.finalHour, PLAYOFF_SCHEDULE.finalMinute)}`;
+}
+var SERBIAN_WEEKDAY_LABELS = {
+  1: "Ponedeljak",
+  2: "Utorak",
+  3: "Sreda",
+  4: "\u010Cetvrtak",
+  5: "Petak",
+  6: "Subota",
+  7: "Nedelja"
+};
+function formatPlayoffTimeLabel(ms) {
+  const p = getBelgradeWallClockParts(ms);
+  const day = SERBIAN_WEEKDAY_LABELS[p.isoWeekday] ?? "Subota";
+  return `${day} ${formatTimeHHMM(p.hour, p.minute)}`;
 }
 
 // server/gameEngine.ts
@@ -2027,6 +2042,16 @@ function getMatchScheduledStartMs(match, tournament) {
   const ms = new Date(raw).getTime();
   return Number.isFinite(ms) ? ms : 0;
 }
+function resolvePlayoffMatchStartTiming(round, roundStartMs, nowMs) {
+  const shifted = roundStartMs - nowMs < PLAYOFF_MIN_LINEUP_MS;
+  const scheduledStartMs = shifted ? nowMs + PLAYOFF_MIN_LINEUP_MS : roundStartMs;
+  return {
+    scheduledStartMs,
+    scheduledStartIso: new Date(scheduledStartMs).toISOString(),
+    windowLabel: shifted ? formatPlayoffTimeLabel(scheduledStartMs) : getPlayoffRoundWindowLabel(round),
+    shifted
+  };
+}
 function getSideInfoFromMatch(match, clanId) {
   if (!clanId) {
     return null;
@@ -2741,6 +2766,13 @@ function createFirestoreStore(db) {
       }
       const battleRef = db.collection("clan_battles").doc(battleId);
       const userRef = db.collection("users_public").doc(callerUid);
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data();
+        if (preBattle.isPlayoff && (preBattle.status === "lineup" || preBattle.status === "active")) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
       const outcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map(
           (n) => battleRef.collection("boards").doc(String(n))
@@ -2871,6 +2903,13 @@ function createFirestoreStore(db) {
       }
       const battleRef = db.collection("clan_battles").doc(battleId);
       const userRef = db.collection("users_public").doc(callerUid);
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data();
+        if (preBattle.isPlayoff && (preBattle.status === "lineup" || preBattle.status === "active")) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
       const outcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map(
           (n) => battleRef.collection("boards").doc(String(n))
@@ -2961,6 +3000,34 @@ function createFirestoreStore(db) {
     },
     async finalizeBattle(battleId, nowMs) {
       const battleRef = db.collection("clan_battles").doc(battleId);
+      const preSnap = await battleRef.get();
+      if (!preSnap.exists) {
+        throw new HttpError(404, "Bitka nije prona\u0111ena.");
+      }
+      const preBattle = preSnap.data();
+      if (preBattle.isPlayoff) {
+        const wasAlreadyFinalized = Boolean(
+          preBattle.finalizedAt || preBattle.status === "completed" || preBattle.status === "expired" || preBattle.status === "cancelled"
+        );
+        await this.syncCurrentPlayoff(nowMs);
+        const boardRefs = [1, 2, 3, 4, 5].map(
+          (n) => battleRef.collection("boards").doc(String(n))
+        );
+        const [freshBattleSnap, ...freshBoardSnaps] = await Promise.all([
+          battleRef.get(),
+          ...boardRefs.map((r) => r.get())
+        ]);
+        const freshBattle = freshBattleSnap.exists ? freshBattleSnap.data() : preBattle;
+        const freshBoards = freshBoardSnaps.filter((s) => s.exists).map((s) => s.data());
+        const isNowFinalized = Boolean(
+          freshBattle.finalizedAt || freshBattle.status === "completed" || freshBattle.status === "expired" || freshBattle.status === "cancelled"
+        );
+        return {
+          battle: freshBattle,
+          boards: freshBoards,
+          finalized: !wasAlreadyFinalized && isNowFinalized
+        };
+      }
       return db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map(
           (n) => battleRef.collection("boards").doc(String(n))
@@ -3126,6 +3193,13 @@ function createFirestoreStore(db) {
       const battleRef = db.collection("clan_battles").doc(battleId);
       const boardRef = battleRef.collection("boards").doc(String(boardNumber));
       const userRef = db.collection("users_public").doc(uid);
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data();
+        if (preBattle.isPlayoff && (preBattle.status === "lineup" || preBattle.status === "active")) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
       const [battleSnap, boardSnap, userSnap] = await Promise.all([
         battleRef.get(),
         boardRef.get(),
@@ -3277,6 +3351,13 @@ function createFirestoreStore(db) {
       const sessionRef = db.collection("game_sessions").doc(sessionId);
       const battleRef = db.collection("clan_battles").doc(battleId);
       const userRef = db.collection("users_public").doc(callerUid);
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data();
+        if (preBattle.isPlayoff && preBattle.status === "lineup") {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
       const txOutcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map(
           (n) => battleRef.collection("boards").doc(String(n))
@@ -3439,7 +3520,10 @@ function createFirestoreStore(db) {
             }
             writePlayerAwards(tx, expiredAwards, expiredAwardTargets, nowMs);
           }
-          return { expiredError: "Vreme za ovu bitku (30 minuta) je isteklo." };
+          return {
+            expiredError: "Vreme za ovu bitku (30 minuta) je isteklo.",
+            syncPlayoffAfter: Boolean(battle.isPlayoff)
+          };
         }
         const targetIdx = boardNumber - 1;
         const targetBoardSnap = boardSnaps[targetIdx];
@@ -3684,9 +3768,42 @@ function createFirestoreStore(db) {
         };
       });
       if ("expiredError" in txOutcome && txOutcome.expiredError) {
+        if ("syncPlayoffAfter" in txOutcome && txOutcome.syncPlayoffAfter) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
         throw new HttpError(400, txOutcome.expiredError);
       }
-      return txOutcome;
+      const result = txOutcome;
+      if (result.battle.isPlayoff && (result.battle.status === "completed" || result.battle.status === "expired" || Boolean(result.battle.finalizedAt))) {
+        await this.syncCurrentPlayoff(nowMs);
+        const freshSnap = await battleRef.get();
+        if (freshSnap.exists) {
+          result.battle = freshSnap.data();
+        }
+      }
+      return result;
+    },
+    async getCurrentPlayoff(nowMs) {
+      const thisWeek = getWeeklyPlayoffSchedule(nowMs);
+      const prevWeek = getWeeklyPlayoffSchedule(thisWeek.prevWeekRefMs);
+      const thisSnap = await db.collection("playoff_tournaments").doc(thisWeek.weekId).get();
+      if (thisSnap.exists) {
+        return thisSnap.data();
+      }
+      if (nowMs < thisWeek.lockAtMs) {
+        const prevSnap = await db.collection("playoff_tournaments").doc(prevWeek.weekId).get();
+        if (prevSnap.exists) {
+          const prevData = prevSnap.data();
+          if (prevData.status === "completed") {
+            return {
+              ...prevData,
+              nextWeekId: thisWeek.weekId,
+              nextLockAt: thisWeek.lockAtIso
+            };
+          }
+        }
+      }
+      return buildUpcomingPlayoffShell(thisWeek);
     },
     async syncCurrentPlayoff(nowMs) {
       const thisWeek = getWeeklyPlayoffSchedule(nowMs);
@@ -3813,12 +3930,15 @@ function createFirestoreStore(db) {
                 const clanA = clansMap.get(m.clanAId);
                 const clanB = clansMap.get(m.clanBId);
                 if (!clanA || !clanB) continue;
+                const timing = resolvePlayoffMatchStartTiming(round, roundStartMs, nowMs);
+                m.scheduledStartAt = timing.scheduledStartIso;
+                m.windowLabel = timing.windowLabel;
                 const payload = buildPlayoffBattlePayload({
                   weekId: schedule.weekId,
                   match: m,
                   clanA,
                   clanB,
-                  scheduledStartMs: roundStartMs,
+                  scheduledStartMs: timing.scheduledStartMs,
                   createdAtMs: nowMs
                 });
                 battle = payload.battle;
@@ -3838,8 +3958,8 @@ function createFirestoreStore(db) {
                   const cReady = boards.length === 5 && boards.every((bd) => Boolean(bd.challengerUserId));
                   const dReady = boards.length === 5 && boards.every((bd) => Boolean(bd.defenderUserId));
                   if (cReady && dReady) {
-                    const startedAt = new Date(schedMs).toISOString();
-                    const endsAt = new Date(schedMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
+                    const startedAt = new Date(nowMs).toISOString();
+                    const endsAt = new Date(nowMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
                     battle = {
                       ...battle,
                       status: "active",
@@ -4374,13 +4494,13 @@ function createApiApp(options) {
   });
   app.get("/api/playoff/current", playoffRateLimit, async (_req, res) => {
     try {
-      const tournament = await options.store.syncCurrentPlayoff(now());
+      const tournament = await options.store.getCurrentPlayoff(now());
       res.json({ tournament });
     } catch (err) {
       sendError(res, err, "Gre\u0161ka pri u\u010Ditavanju Playoff turnira.");
     }
   });
-  app.post("/api/playoff/current", playoffRateLimit, async (_req, res) => {
+  app.post("/api/playoff/current", requireAuth, playoffRateLimit, async (_req, res) => {
     try {
       const tournament = await options.store.syncCurrentPlayoff(now());
       res.json({ tournament });

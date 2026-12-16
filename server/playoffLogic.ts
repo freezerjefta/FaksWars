@@ -1,11 +1,13 @@
 import {
   DEFAULT_CREST_CONFIG,
   formatClanSubtitle,
+  formatPlayoffTimeLabel,
   getPlayoffRoundWindowLabel,
   NOVI_SAD_FACULTIES,
   PLAYOFF_MAX_CLANS,
   PLAYOFF_MIN_CLAN_MEMBERS,
   PLAYOFF_MIN_CLANS,
+  PLAYOFF_MIN_LINEUP_MS,
   PLAYOFF_PRIZES,
   type WeeklyPlayoffSchedule,
 } from '../shared/noviSadData.ts';
@@ -113,6 +115,28 @@ export function getMatchScheduledStartMs(
   if (!raw) return 0;
   const ms = new Date(raw).getTime();
   return Number.isFinite(ms) ? ms : 0;
+}
+
+export function resolvePlayoffMatchStartTiming(
+  round: 'quarterfinal' | 'semifinal' | 'final',
+  roundStartMs: number,
+  nowMs: number,
+): {
+  scheduledStartMs: number;
+  scheduledStartIso: string;
+  windowLabel: string;
+  shifted: boolean;
+} {
+  const shifted = roundStartMs - nowMs < PLAYOFF_MIN_LINEUP_MS;
+  const scheduledStartMs = shifted ? nowMs + PLAYOFF_MIN_LINEUP_MS : roundStartMs;
+  return {
+    scheduledStartMs,
+    scheduledStartIso: new Date(scheduledStartMs).toISOString(),
+    windowLabel: shifted
+      ? formatPlayoffTimeLabel(scheduledStartMs)
+      : getPlayoffRoundWindowLabel(round),
+    shifted,
+  };
 }
 
 function getSideInfoFromMatch(match: PlayoffMatchEntry, clanId: string) {

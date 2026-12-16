@@ -20,6 +20,7 @@ import {
   calculateBattlePoints,
   DEFAULT_CREST_CONFIG,
   formatClanSubtitle,
+  formatPlayoffTimeLabel,
   getPlayoffRoundWindowLabel,
   MAX_BOARDS_PER_PLAYER,
   MINI_GAME_META,
@@ -138,6 +139,16 @@ function getNextPlayoffCountdownTarget(
 
   if (liveMatchEnds[0]) {
     return { label: 'Do kraja runde u toku', targetMs: liveMatchEnds[0] };
+  }
+
+  const lineupMatchStarts = playoff.matches
+    .filter((m) => m.status === 'lineup' && m.scheduledStartAt)
+    .map((m) => parseIso(m.scheduledStartAt))
+    .filter((t) => t > nowMs)
+    .sort((a, b) => a - b);
+
+  if (lineupMatchStarts[0]) {
+    return { label: 'Sledeći meč počinje', targetMs: lineupMatchStarts[0] };
   }
 
   const qfMs = parseIso(playoff.qfAt);
@@ -349,11 +360,13 @@ export function ClanBattlesAndPlayoffView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedBattleId, myClan.id]);
 
-  // 1-second countdown ticker while selected battle is in lineup/active OR playoff tab is open
+  // 1-second countdown ticker while selected battle is in lineup/active OR playoff tab/battle is open
   const battlePhase = activeBattle?.status;
+  const activeIsPlayoff = Boolean(activeBattle?.isPlayoff);
+  const activePlayoffBattleId = activeIsPlayoff ? activeBattle?.id : undefined;
   useEffect(() => {
     const needsBattleTick = battlePhase === 'lineup' || battlePhase === 'active';
-    const needsPlayoffTick = subTab === 'playoff';
+    const needsPlayoffTick = subTab === 'playoff' || activeIsPlayoff;
     if (!needsBattleTick && !needsPlayoffTick) {
       return;
     }
@@ -364,9 +377,9 @@ export function ClanBattlesAndPlayoffView({
     return () => {
       window.clearInterval(interval);
     };
-  }, [selectedBattleId, battlePhase, subTab]);
+  }, [selectedBattleId, battlePhase, subTab, activeIsPlayoff]);
 
-  // Lazy server sync when opening Playoff tab
+  // Lazy server sync when opening Playoff tab or entering a playoff battle
   const handleSyncPlayoff = useCallback(async () => {
     setSyncingPlayoff(true);
     setPlayoffError('');
@@ -382,33 +395,54 @@ export function ClanBattlesAndPlayoffView({
   }, [onSyncPlayoff]);
 
   useEffect(() => {
-    if (subTab === 'playoff') {
+    if (subTab === 'playoff' || activePlayoffBattleId) {
       void handleSyncPlayoff();
     }
-  }, [subTab, handleSyncPlayoff]);
+  }, [subTab, activePlayoffBattleId, handleSyncPlayoff]);
 
-  // Auto-sync when a Playoff round countdown reaches 0 while viewing Playoff tab
+  // Auto-sync when countdown to round start (or live round end + grace) reaches 0 while viewing Playoff tab or playoff battle
   useEffect(() => {
-    if (subTab !== 'playoff' || !playoff) return;
+    const isViewingPlayoff = subTab === 'playoff' || activeIsPlayoff;
+    if (!isViewingPlayoff || !playoff) return;
     const dueTimestamps = [
-      playoff.lockAt ? new Date(playoff.lockAt).getTime() : 0,
-      playoff.qfAt ? new Date(playoff.qfAt).getTime() : 0,
-      playoff.sfAt ? new Date(playoff.sfAt).getTime() : 0,
-      playoff.finalAt ? new Date(playoff.finalAt).getTime() : 0,
+      playoff.status === 'upcoming' && playoff.lockAt ? new Date(playoff.lockAt).getTime() : 0,
+      ...playoff.matches
+        .filter((m) => m.status === 'lineup' && m.scheduledStartAt)
+        .map((m) => new Date(m.scheduledStartAt!).getTime()),
       ...playoff.matches
         .filter((m) => m.status === 'live' && m.endsAt)
         .map((m) => new Date(m.endsAt!).getTime() + BATTLE_END_GRACE_MS),
     ].filter((t) => t > 0 && nowMs >= t);
 
     if (dueTimestamps.length === 0) return;
-    const boundaryKey = `${playoff.id}:${playoff.status}:${Math.max(...dueTimestamps)}`;
+    const boundaryKey = `${playoff.id}:${playoff.status}:${dueTimestamps.length}:${Math.max(...dueTimestamps)}`;
     if (playoffBoundarySyncKeyRef.current === boundaryKey) return;
     playoffBoundarySyncKeyRef.current = boundaryKey;
 
     onSyncPlayoff().catch(() => {
       // Ignore transient error; user can also refresh manually
     });
-  }, [subTab, playoff, nowMs, onSyncPlayoff]);
+  }, [subTab, activeIsPlayoff, playoff, nowMs, onSyncPlayoff]);
+
+  // Poll every 60s while Playoff tab or playoff battle is open and a round is in progress
+  const hasLivePlayoffRound =
+    Boolean(playoff?.matches.some((m) => m.status === 'live')) ||
+    Boolean(activeIsPlayoff && battlePhase === 'active');
+
+  useEffect(() => {
+    const isViewingPlayoff = subTab === 'playoff' || activeIsPlayoff;
+    if (!isViewingPlayoff || !hasLivePlayoffRound) return;
+
+    const interval = window.setInterval(() => {
+      onSyncPlayoff().catch(() => {
+        // Ignore transient polling error
+      });
+    }, 60_000);
+
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [subTab, activeIsPlayoff, hasLivePlayoffRound, onSyncPlayoff]);
 
   // Auto-finalize / sync on client when timer + 5s battle-end grace reaches 0
   useEffect(() => {
@@ -822,7 +856,12 @@ export function ClanBattlesAndPlayoffView({
                       {activeBattle.isPlayoff ? (
                         <span className="inline-flex items-center gap-1 text-[#7A4A0B]">
                           <Crown className="w-3.5 h-3.5 fill-[#D99B26]" />
-                          Playoff {activeBattle.round ? `· ${getPlayoffRoundWindowLabel(activeBattle.round)}` : ''}
+                          Playoff{' '}
+                          {activeBattle.lineupExpiresAt
+                            ? `· ${formatPlayoffTimeLabel(new Date(activeBattle.lineupExpiresAt).getTime())}`
+                            : activeBattle.round
+                              ? `· ${getPlayoffRoundWindowLabel(activeBattle.round)}`
+                              : ''}
                         </span>
                       ) : (
                         <span>5v5 Best-of-5</span>
@@ -1333,6 +1372,17 @@ export function ClanBattlesAndPlayoffView({
                             (Boolean(m.clanBId) && m.clanBId === myClan.id);
                           const canInspectA = Boolean(m.clanAId) && !m.clanAId.startsWith('seed_');
                           const canInspectB = Boolean(m.clanBId) && !m.clanBId.startsWith('seed_');
+                          const baseRoundIso =
+                            roundKey === 'quarterfinal'
+                              ? playoff.qfAt
+                              : roundKey === 'semifinal'
+                                ? playoff.sfAt
+                                : playoff.finalAt;
+                          const isShiftedStart =
+                            !m.bye &&
+                            Boolean(m.scheduledStartAt && baseRoundIso) &&
+                            new Date(m.scheduledStartAt!).getTime() >
+                              new Date(baseRoundIso!).getTime();
 
                           return (
                             <div
@@ -1344,8 +1394,22 @@ export function ClanBattlesAndPlayoffView({
                               }`}
                             >
                               <div className="flex items-center justify-between gap-2 text-[11px] text-[#6A5037]">
-                                <span className="font-semibold">{m.slotLabel}</span>
-                                <span className={`${statusInfo.toneClass} font-mono-nums`}>
+                                <span className="font-semibold">
+                                  {m.slotLabel}
+                                  {!m.bye && m.windowLabel ? (
+                                    <span
+                                      className={
+                                        isShiftedStart
+                                          ? 'text-[#9E2A2B] font-bold'
+                                          : 'text-[#6A5037] font-normal'
+                                      }
+                                    >
+                                      {' '}
+                                      · {isShiftedStart ? `Pomereno: ${m.windowLabel}` : m.windowLabel}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className={`${statusInfo.toneClass} font-mono-nums shrink-0`}>
                                   {statusInfo.label}
                                   {typeof statusInfo.countdownMs === 'number' &&
                                   statusInfo.countdownMs > 0

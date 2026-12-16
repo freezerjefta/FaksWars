@@ -52,6 +52,7 @@ import {
   getPlayoffBattleId,
   propagateBracketSlots,
   resolveHigherSeedClanId,
+  resolvePlayoffMatchStartTiming,
 } from '../playoffLogic.ts';
 import { ASOCIJACIJE_TEST_FIXTURES, SPOJNICE_TEST_FIXTURES } from '../serbianData.ts';
 import {
@@ -397,6 +398,10 @@ export class InMemoryServerStore implements ServerStore {
     if (!Number.isInteger(params.boardNumber) || params.boardNumber < 1 || params.boardNumber > 5) {
       throw new HttpError(400, 'Neispravan broj table (1–5).');
     }
+    const preBattle = this.battles.get(params.battleId);
+    if (preBattle?.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+      await this.syncCurrentPlayoff(nowMs);
+    }
     const battle = this.battles.get(params.battleId);
     if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
     const user = this.users.get(params.callerUid);
@@ -500,6 +505,10 @@ export class InMemoryServerStore implements ServerStore {
     if (!Number.isInteger(params.boardNumber) || params.boardNumber < 1 || params.boardNumber > 5) {
       throw new HttpError(400, 'Neispravan broj table (1–5).');
     }
+    const preBattle = this.battles.get(params.battleId);
+    if (preBattle?.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+      await this.syncCurrentPlayoff(nowMs);
+    }
     const battle = this.battles.get(params.battleId);
     if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
     const user = this.users.get(params.callerUid);
@@ -564,8 +573,36 @@ export class InMemoryServerStore implements ServerStore {
   }
 
   async finalizeBattle(battleId: string, nowMs: number) {
-    const battle = this.battles.get(battleId);
-    if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
+    const preBattle = this.battles.get(battleId);
+    if (!preBattle) throw new HttpError(404, 'Bitka nije pronađena.');
+
+    if (preBattle.isPlayoff) {
+      const wasAlreadyFinalized = Boolean(
+        preBattle.finalizedAt ||
+          preBattle.status === 'completed' ||
+          preBattle.status === 'expired' ||
+          preBattle.status === 'cancelled',
+      );
+      await this.syncCurrentPlayoff(nowMs);
+      const freshBattle = this.battles.get(battleId) ?? preBattle;
+      const freshBoardMap = this.boards.get(battleId);
+      const freshBoards = freshBoardMap
+        ? Array.from(freshBoardMap.values()).sort((a, b) => a.boardNumber - b.boardNumber)
+        : [];
+      const isNowFinalized = Boolean(
+        freshBattle.finalizedAt ||
+          freshBattle.status === 'completed' ||
+          freshBattle.status === 'expired' ||
+          freshBattle.status === 'cancelled',
+      );
+      return {
+        battle: structuredClone(freshBattle),
+        boards: structuredClone(freshBoards),
+        finalized: !wasAlreadyFinalized && isNowFinalized,
+      };
+    }
+
+    const battle = preBattle;
     const boardMap = this.boards.get(battleId);
     const boardsList = boardMap
       ? Array.from(boardMap.values()).sort((a, b) => a.boardNumber - b.boardNumber)
@@ -667,6 +704,10 @@ export class InMemoryServerStore implements ServerStore {
     uid: string,
     nowMs: number,
   ) {
+    const preBattle = this.battles.get(battleId);
+    if (preBattle?.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+      await this.syncCurrentPlayoff(nowMs);
+    }
     const battle = this.battles.get(battleId);
     if (!battle) throw new HttpError(404, 'Bitka nije pronađena.');
     const board = this.boards.get(battleId)?.get(boardNumber);
@@ -820,6 +861,10 @@ export class InMemoryServerStore implements ServerStore {
     callerUid: string,
     nowMs: number,
   ) {
+    const preBattle = this.battles.get(battleId);
+    if (preBattle?.isPlayoff && preBattle.status === 'lineup') {
+      await this.syncCurrentPlayoff(nowMs);
+    }
     const session = this.sessions.get(sessionId);
     const battle = this.battles.get(battleId);
     const board = this.boards.get(battleId)?.get(boardNumber);
@@ -857,6 +902,8 @@ export class InMemoryServerStore implements ServerStore {
     if (session.startedAt >= battleEndsAtMs || nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS) {
       if (nowMs >= battleEndsAtMs + BATTLE_END_GRACE_MS) {
         await this.finalizeBattle(battleId, nowMs);
+      } else if (battle.isPlayoff) {
+        await this.syncCurrentPlayoff(nowMs);
       }
       throw new HttpError(400, 'Vreme za ovu bitku (30 minuta) je isteklo.');
     }
@@ -1029,8 +1076,18 @@ export class InMemoryServerStore implements ServerStore {
     session.battleSettled = true;
     this.applyPlayerAwards(boardAwards, nowMs);
 
+    if (
+      battle.isPlayoff &&
+      (battle.status === 'completed' ||
+        battle.status === 'expired' ||
+        Boolean(battle.finalizedAt))
+    ) {
+      await this.syncCurrentPlayoff(nowMs);
+    }
+
+    const latestBattle = this.battles.get(battleId) ?? battle;
     return {
-      battle: structuredClone(battle),
+      battle: structuredClone(latestBattle),
       board: structuredClone(board),
       wonBoard,
       points: session.finalPoints,
@@ -1087,12 +1144,16 @@ export class InMemoryServerStore implements ServerStore {
           const clanB = this.clans.get(m.clanBId);
           if (!clanA || !clanB) continue;
 
+          const timing = resolvePlayoffMatchStartTiming(round, roundStartMs, nowMs);
+          m.scheduledStartAt = timing.scheduledStartIso;
+          m.windowLabel = timing.windowLabel;
+
           const payload = buildPlayoffBattlePayload({
             weekId: schedule.weekId,
             match: m,
             clanA,
             clanB,
-            scheduledStartMs: roundStartMs,
+            scheduledStartMs: timing.scheduledStartMs,
             createdAtMs: nowMs,
           });
           this.battles.set(bId, payload.battle);
@@ -1122,8 +1183,8 @@ export class InMemoryServerStore implements ServerStore {
 
             if (cReady && dReady) {
               battle.status = 'active';
-              battle.startedAt = new Date(schedMs).toISOString();
-              battle.endsAt = new Date(schedMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
+              battle.startedAt = new Date(nowMs).toISOString();
+              battle.endsAt = new Date(nowMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
               battle.expiresAt = battle.endsAt;
               m.status = 'live';
               m.endsAt = battle.endsAt;
@@ -1303,6 +1364,29 @@ export class InMemoryServerStore implements ServerStore {
     tournament.status = deriveTournamentStatus(tournament.matches, tournament.championClanId);
     this.playoffs.set(schedule.weekId, structuredClone(tournament));
     return structuredClone(tournament);
+  }
+
+  async getCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc> {
+    const thisWeek = getWeeklyPlayoffSchedule(nowMs);
+    const prevWeek = getWeeklyPlayoffSchedule(thisWeek.prevWeekRefMs);
+
+    const existing = this.playoffs.get(thisWeek.weekId);
+    if (existing) {
+      return structuredClone(existing);
+    }
+
+    if (nowMs < thisWeek.lockAtMs) {
+      const prevExisting = this.playoffs.get(prevWeek.weekId);
+      if (prevExisting && prevExisting.status === 'completed') {
+        return {
+          ...structuredClone(prevExisting),
+          nextWeekId: thisWeek.weekId,
+          nextLockAt: thisWeek.lockAtIso,
+        };
+      }
+    }
+
+    return buildUpcomingPlayoffShell(thisWeek);
   }
 
   async syncCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc> {

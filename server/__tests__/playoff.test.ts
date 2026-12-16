@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import * as esbuild from 'esbuild';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type {
   ClanDoc,
@@ -16,6 +18,7 @@ import {
   DEFAULT_GAME_STATS,
   getBelgradeWallClockParts,
   getWeeklyPlayoffSchedule,
+  PLAYOFF_MIN_LINEUP_MS,
   PLAYOFF_PRIZES,
 } from '../../shared/noviSadData.ts';
 import { createApiApp, type AuthVerifier } from '../app.ts';
@@ -302,18 +305,18 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
     });
 
     const responses = await Promise.all([
+      api('/api/playoff/current', { method: 'POST', token: 'token_admin' }),
+      api('/api/playoff/current', { method: 'POST', token: 'token_admin' }),
+      api('/api/playoff/current', { method: 'POST', token: 'token_admin' }),
+      api('/api/playoff/current', { method: 'POST', token: 'token_admin' }),
       api('/api/playoff/current', { method: 'GET' }),
-      api('/api/playoff/current', { method: 'POST' }),
       api('/api/playoff/current', { method: 'GET' }),
-      api('/api/playoff/current', { method: 'POST' }),
-      api('/api/playoff/current', { method: 'GET' }),
-      api('/api/playoff/current', { method: 'POST' }),
     ]);
 
     for (const r of responses) {
       expect(r.status).toBe(200);
     }
-    const tournaments = responses.map((r) => r.data.tournament as PlayoffTournamentDoc);
+    const tournaments = responses.slice(0, 4).map((r) => r.data.tournament as PlayoffTournamentDoc);
     expect(tournaments.every((t) => t.id === '2026-W51')).toBe(true);
     expect(store.playoffs.size).toBe(1);
     expect(store.battles.size).toBe(4); // exactly 4 QF battles
@@ -336,7 +339,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
     );
 
     // 2 clans go straight to Final at Saturday 20:00
-    const init = await api('/api/playoff/current', { method: 'GET' });
+    const init = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     const tournament = init.data.tournament as PlayoffTournamentDoc;
     const finalMatch = tournament.matches.find((m) => m.matchId === 'final_1')!;
     expect(finalMatch.status).toBe('lineup');
@@ -363,7 +366,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
     expect(beforeStart.status).toBe('lineup');
 
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 59);
-    await api('/api/playoff/current', { method: 'GET' });
+    await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     expect(store.battles.get(battleId)!.status).toBe('lineup');
 
     // Game start must fail while battle is still in lineup
@@ -377,7 +380,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // At Saturday 20:00 exact start time, lazy sync transitions battle to active for 30 min
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 0);
-    const activeRes = await api('/api/playoff/current', { method: 'GET' });
+    const activeRes = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     expect(activeRes.status).toBe(200);
     const activeBattle = store.battles.get(battleId)!;
     expect(activeBattle.status).toBe('active');
@@ -403,7 +406,8 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
       makeClan({ id: 'clan_4', facultyId: 'pfns', points: 600, memberCount: 5 }),
     );
 
-    const t0 = (await api('/api/playoff/current')).data.tournament as PlayoffTournamentDoc;
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
     // 4 clans: SF1 is #1 vs #4 (clan_1 vs clan_4), SF2 is #2 vs #3 (clan_2 vs clan_3)
     const sf1 = t0.matches.find((m) => m.matchId === 'sf_1')!;
     const sf2 = t0.matches.find((m) => m.matchId === 'sf_2')!;
@@ -429,7 +433,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Advance clock to Saturday 19:00 (SF scheduled start)
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 0);
-    const res = await api('/api/playoff/current', { method: 'GET' });
+    const res = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     const t1 = res.data.tournament as PlayoffTournamentDoc;
 
     const sf1After = t1.matches.find((m) => m.matchId === 'sf_1')!;
@@ -463,7 +467,8 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
       makeClan({ id: 'seed_low', facultyId: 'pmf', points: 500, memberCount: 5 }),
     );
 
-    const t0 = (await api('/api/playoff/current')).data.tournament as PlayoffTournamentDoc;
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
     const fin = t0.matches.find((m) => m.matchId === 'final_1')!;
     const battleId = fin.battleId!;
 
@@ -480,11 +485,11 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Start Final at Saturday 20:00, play nothing so it's 0:0 draw after 30 min + 5s grace
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 0);
-    await api('/api/playoff/current');
+    await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     expect(store.battles.get(battleId)!.status).toBe('active');
 
     fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS + 1000;
-    const endRes = await api('/api/playoff/current');
+    const endRes = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
     const tEnd = endRes.data.tournament as PlayoffTournamentDoc;
     const finEnd = tEnd.matches.find((m) => m.matchId === 'final_1')!;
 
@@ -513,7 +518,8 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
       makeClan({ id: 'c4_pfns', facultyId: 'pfns', points: 600, memberCount: 5, name: 'Pravni Orlovi' }),
     );
 
-    const t0 = (await api('/api/playoff/current')).data.tournament as PlayoffTournamentDoc;
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
     const sf1 = t0.matches.find((m) => m.matchId === 'sf_1')!; // c1 vs c4
     const sf2 = t0.matches.find((m) => m.matchId === 'sf_2')!; // c2 vs c3
 
@@ -539,7 +545,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Start SF at Saturday 19:00
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 0);
-    await api('/api/playoff/current');
+    await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
 
     // In SF1, c4 plays its Moj broj board and scores points while c1 submits nothing -> c4 beats #1!
     const sf1Boards = Array.from(store.boards.get(sf1.battleId!)!.values());
@@ -568,7 +574,8 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Finish SF 30m + 5s -> SF1 won by c4, SF2 won by c2 (higher seed tiebreak)
     fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS + 1000;
-    const postSf = (await api('/api/playoff/current')).data.tournament as PlayoffTournamentDoc;
+    const postSf = (await api('/api/playoff/current', { method: 'POST', token: `token_${c4[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
     expect(postSf.status).toBe('finals');
     const finalMatch = postSf.matches.find((m) => m.matchId === 'final_1')!;
     expect(finalMatch.clanAId).toBe('c4_pfns');
@@ -589,7 +596,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Start Final at 20:00, c4 plays its Moj broj board & wins
     fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 0);
-    await api('/api/playoff/current');
+    await api('/api/playoff/current', { method: 'POST', token: `token_${c4[0]}` });
 
     const finBoards = Array.from(store.boards.get(finalMatch.battleId!)!.values());
     const finMbBoard = finBoards.find((b) => b.gameType === 'moj_broj')!;
@@ -620,7 +627,7 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // End Final -> champion = c4_pfns (+100), runner-up = c2_pmf (+40), SF losers = c1_ftn (+15), c3_mfns (+15)
     fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS + 1000;
-    const completedRes = await api('/api/playoff/current');
+    const completedRes = await api('/api/playoff/current', { method: 'POST', token: `token_${c4[0]}` });
     const completed = completedRes.data.tournament as PlayoffTournamentDoc;
 
     expect(completed.status).toBe('completed');
@@ -641,12 +648,426 @@ describe('Weekly Playoff Tournament (Real Battles, Lazy Sync, Prizes & Rules)', 
 
     // Repeated syncs never double-award prizes
     for (let i = 0; i < 4; i++) {
-      await api('/api/playoff/current', { method: i % 2 === 0 ? 'GET' : 'POST' });
+      await api('/api/playoff/current',
+        i % 2 === 0 ? { method: 'GET' } : { method: 'POST', token: `token_${c4[0]}` },
+      );
     }
     expect(store.clans.get('c4_pfns')!.points).toBe(600 + PLAYOFF_PRIZES.winner);
     expect(store.clans.get('c2_pmf')!.points).toBe(800 + PLAYOFF_PRIZES.runnerUp);
     expect(store.clans.get('c1_ftn')!.points).toBe(900 + PLAYOFF_PRIZES.semifinalist);
     expect(store.clans.get('c3_mfns')!.points).toBe(700 + PLAYOFF_PRIZES.semifinalist);
+  });
+
+  it('keeps GET /api/playoff/current read-only & unauthenticated while requiring auth + rate limit on POST /api/playoff/current', async () => {
+    const c1 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'ro_ftn', facultyId: 'ftn', points: 900, memberCount: 5 }),
+    );
+    seedClanWithMembers(
+      store,
+      makeClan({ id: 'ro_pmf', facultyId: 'pmf', points: 800, memberCount: 5 }),
+    );
+
+    // GET without token reads empty/upcoming shell and does NOT create tournament or battles
+    const getBefore = await api('/api/playoff/current', { method: 'GET' });
+    expect(getBefore.status).toBe(200);
+    expect((getBefore.data.tournament as PlayoffTournamentDoc).status).toBe('upcoming');
+    expect(store.playoffs.size).toBe(0);
+    expect(store.battles.size).toBe(0);
+
+    // POST without token is rejected with 401
+    const postUnauth = await api('/api/playoff/current', { method: 'POST' });
+    expect(postUnauth.status).toBe(401);
+    expect(store.playoffs.size).toBe(0);
+
+    // POST with auth creates the tournament
+    const postAuth = await api('/api/playoff/current', {
+      method: 'POST',
+      token: `token_${c1[0]}`,
+    });
+    expect(postAuth.status).toBe(200);
+    expect((postAuth.data.tournament as PlayoffTournamentDoc).status).toBe('finals');
+    expect(store.battles.size).toBe(1);
+
+    // Even past Saturday 20:00, unauthenticated GET only reads DB without triggering forfeit/sync
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 5);
+    const getAfterDeadline = await api('/api/playoff/current', { method: 'GET' });
+    expect(getAfterDeadline.status).toBe(200);
+    expect((getAfterDeadline.data.tournament as PlayoffTournamentDoc).status).toBe('finals');
+    const fin = (getAfterDeadline.data.tournament as PlayoffTournamentDoc).matches.find(
+      (m) => m.matchId === 'final_1',
+    )!;
+    expect(fin.status).toBe('lineup');
+
+    // Dedicated rate-limit check on POST /api/playoff/current (30/min)
+    const rlApp = createApiApp({ auth: authVerifier, store, now: () => fakeNow });
+    const rlServer = http.createServer(rlApp);
+    await new Promise<void>((resolve) => rlServer.listen(0, '127.0.0.1', resolve));
+    const rlPort = (rlServer.address() as { port: number }).port;
+    try {
+      let lastStatus = 200;
+      for (let i = 0; i < 31; i++) {
+        const res = await fetch(`http://127.0.0.1:${rlPort}/api/playoff/current`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer token_rate_tester',
+          },
+          body: '{}',
+        });
+        lastStatus = res.status;
+      }
+      expect(lastStatus).toBe(429);
+    } finally {
+      await new Promise<void>((resolve, reject) => rlServer.close((e) => (e ? reject(e) : resolve())));
+    }
+  });
+
+  it('triggers syncCurrentPlayoff from claim/unclaim/start/submit/finalize on playoff battles and creates next round battle immediately', async () => {
+    const c1 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'sync_c1', facultyId: 'ftn', points: 900, memberCount: 5 }),
+    );
+    const c2 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'sync_c2', facultyId: 'pmf', points: 800, memberCount: 5 }),
+    );
+    const c3 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'sync_c3', facultyId: 'mfns', points: 700, memberCount: 5 }),
+    );
+    const c4 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'sync_c4', facultyId: 'pfns', points: 600, memberCount: 5 }),
+    );
+
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
+    const sf1 = t0.matches.find((m) => m.matchId === 'sf_1')!; // c1 vs c4
+    const sf2 = t0.matches.find((m) => m.matchId === 'sf_2')!; // c2 vs c3
+
+    // Claim & unclaim on sf_1 work before 19:00 and reclaim
+    await api('/api/battle/claim-board', {
+      token: `token_${c1[0]}`,
+      body: { battleId: sf1.battleId, boardNumber: 1 },
+    });
+    const uncl = await api('/api/battle/unclaim-board', {
+      token: `token_${c1[0]}`,
+      body: { battleId: sf1.battleId, boardNumber: 1 },
+    });
+    expect(uncl.status).toBe(200);
+
+    for (let b = 1; b <= 5; b++) {
+      await api('/api/battle/claim-board', {
+        token: `token_${c1[b - 1]}`,
+        body: { battleId: sf1.battleId, boardNumber: b },
+      });
+      await api('/api/battle/claim-board', {
+        token: `token_${c4[b - 1]}`,
+        body: { battleId: sf1.battleId, boardNumber: b },
+      });
+      await api('/api/battle/claim-board', {
+        token: `token_${c2[b - 1]}`,
+        body: { battleId: sf2.battleId, boardNumber: b },
+      });
+      await api('/api/battle/claim-board', {
+        token: `token_${c3[b - 1]}`,
+        body: { battleId: sf2.battleId, boardNumber: b },
+      });
+    }
+
+    // Advance to 19:00 WITHOUT calling /api/playoff/current; start game on sf_1 (getBattleStartEligibility)
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 0);
+    const sf1Boards = Array.from(store.boards.get(sf1.battleId!)!.values());
+    const sf1MbBoard = sf1Boards.find((b) => b.gameType === 'moj_broj')!;
+    const sf1Start = await api('/api/game/moj-broj/start', {
+      token: `token_${c1[sf1MbBoard.boardNumber - 1]}`,
+      body: { mode: 'battle', battleId: sf1.battleId, boardNumber: sf1MbBoard.boardNumber },
+    });
+    expect(sf1Start.status).toBe(200);
+    expect(store.battles.get(sf1.battleId!)!.status).toBe('active');
+
+    // Submit c1's winning score on sf_1 Moj Broj
+    const sf1Nums = sf1Start.data.numbers as number[];
+    await api('/api/game/moj-broj/submit', {
+      token: `token_${c1[sf1MbBoard.boardNumber - 1]}`,
+      body: { sessionId: sf1Start.data.sessionId, expression: `${sf1Nums[0]} + ${sf1Nums[1]}` },
+    });
+    await api('/api/battle/submit-board', {
+      token: `token_${c1[sf1MbBoard.boardNumber - 1]}`,
+      body: {
+        battleId: sf1.battleId,
+        boardNumber: sf1MbBoard.boardNumber,
+        sessionId: sf1Start.data.sessionId,
+      },
+    });
+
+    // Activate sf_2 via claim-board check past 19:00 (returns 400 because lineup closed, after syncing sf_2 to active)
+    const lateClaim = await api('/api/battle/claim-board', {
+      token: `token_${c2[0]}`,
+      body: { battleId: sf2.battleId, boardNumber: 1 },
+    });
+    expect(lateClaim.status).toBe(400);
+    expect(store.battles.get(sf2.battleId!)!.status).toBe('active');
+
+    // Advance past 30m + 5s grace and finalize sf_1 ONLY via /api/battle/finalize (no /api/playoff/current!)
+    fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS + 1000;
+    const finSf1 = await api('/api/battle/finalize', {
+      token: `token_${c1[0]}`,
+      body: { battleId: sf1.battleId },
+    });
+    expect(finSf1.status).toBe(200);
+    expect(finSf1.data.finalized).toBe(true);
+    // Final battle is created immediately when BOTH SF winners are resolved inside sync!
+    // Because syncCurrentPlayoff ran on sf_1 finalize and sf_2 was also past endsAt + 5s,
+    // both SFs finalized and Final was created right away!
+    const tAfter = (await api('/api/playoff/current', { method: 'GET' }))
+      .data.tournament as PlayoffTournamentDoc;
+    expect(tAfter.status).toBe('finals');
+    const finalMatch = tAfter.matches.find((m) => m.matchId === 'final_1')!;
+    expect(finalMatch.clanAId).toBe('sync_c1');
+    expect(finalMatch.clanBId).toBe('sync_c2');
+    expect(finalMatch.status).toBe('lineup');
+    expect(finalMatch.battleId).toBeTruthy();
+    expect(store.battles.has(finalMatch.battleId!)).toBe(true);
+
+    // Also verify early completion via submit-board creates next-round battle immediately:
+    // Make a fresh 4-clan playoff where SF1 finishes by finalize early and SF2 finishes on 3rd board win via submit-board
+    store.resetAll();
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 18, 20, 5);
+    const d1 = seedClanWithMembers(store, makeClan({ id: 'sb_1', facultyId: 'ftn', points: 900 }));
+    const d2 = seedClanWithMembers(store, makeClan({ id: 'sb_2', facultyId: 'pmf', points: 800 }));
+    const d3 = seedClanWithMembers(store, makeClan({ id: 'sb_3', facultyId: 'mfns', points: 700 }));
+    const d4 = seedClanWithMembers(store, makeClan({ id: 'sb_4', facultyId: 'pfns', points: 600 }));
+    const tSub = (await api('/api/playoff/current', { method: 'POST', token: `token_${d1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
+    const s1 = tSub.matches.find((m) => m.matchId === 'sf_1')!;
+    const s2 = tSub.matches.find((m) => m.matchId === 'sf_2')!;
+    for (let b = 1; b <= 5; b++) {
+      await api('/api/battle/claim-board', { token: `token_${d1[b - 1]}`, body: { battleId: s1.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${d4[b - 1]}`, body: { battleId: s1.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${d2[b - 1]}`, body: { battleId: s2.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${d3[b - 1]}`, body: { battleId: s2.battleId, boardNumber: b } });
+    }
+    // Start both at 19:00 via finalize/start
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 0);
+    await api('/api/battle/finalize', { token: `token_${d1[0]}`, body: { battleId: s1.battleId } });
+    expect(store.battles.get(s1.battleId!)!.status).toBe('active');
+    expect(store.battles.get(s2.battleId!)!.status).toBe('active');
+
+    // Play 3 MojBroj/Slagalica/Skocko/Spojnice/Asocijacije? Easier: have d2 win 3 boards by resolving 3 boards in s2
+    // Wait: simulate s1 completed by forfeit check? We already can finish 3 boards of s2 via real game starts + submits!
+    const s2Boards = Array.from(store.boards.get(s2.battleId!)!.values());
+    for (const bd of s2Boards.slice(0, 3)) {
+      const pWin = d2[bd.boardNumber - 1];
+      const pLose = d3[bd.boardNumber - 1];
+      const gEndpoint = bd.gameType === 'moj_broj' ? 'moj-broj' : bd.gameType;
+      const winStart = await api(`/api/game/${gEndpoint}/start`, {
+        token: `token_${pWin}`,
+        body: { mode: 'battle', battleId: s2.battleId, boardNumber: bd.boardNumber },
+      });
+      const loseStart = await api(`/api/game/${gEndpoint}/start`, {
+        token: `token_${pLose}`,
+        body: { mode: 'battle', battleId: s2.battleId, boardNumber: bd.boardNumber },
+      });
+      // Give pWin points > 0 where needed or advance time cleanly; even simpler: resolve all 5 boards on s1 first via forfeit? No, resolve 1..5 with finish
+      if (bd.gameType === 'moj_broj') {
+        const nums = winStart.data.numbers as number[];
+        await api('/api/game/moj-broj/submit', { token: `token_${pWin}`, body: { sessionId: winStart.data.sessionId, expression: `${nums[0]} + ${nums[1]}` } });
+        await api('/api/game/moj-broj/submit', { token: `token_${pLose}`, body: { sessionId: loseStart.data.sessionId, expression: '1' } });
+      } else if (bd.gameType === 'skocko') {
+        await api('/api/game/skocko/finish', { token: `token_${pWin}`, body: { sessionId: winStart.data.sessionId } });
+        await api('/api/game/skocko/finish', { token: `token_${pLose}`, body: { sessionId: loseStart.data.sessionId } });
+      } else {
+        const finishUrl = bd.gameType === 'slagalica' ? '/api/game/slagalica/submit' : `/api/game/${gEndpoint}/finish`;
+        await api(finishUrl, { token: `token_${pWin}`, body: { sessionId: winStart.data.sessionId, ...(bd.gameType === 'slagalica' ? { word: '' } : {}) } });
+        await api(finishUrl, { token: `token_${pLose}`, body: { sessionId: loseStart.data.sessionId, ...(bd.gameType === 'slagalica' ? { word: '' } : {}) } });
+      }
+      await api('/api/battle/submit-board', {
+        token: `token_${pWin}`,
+        body: { battleId: s2.battleId, boardNumber: bd.boardNumber, sessionId: winStart.data.sessionId },
+      });
+      await api('/api/battle/submit-board', {
+        token: `token_${pLose}`,
+        body: { battleId: s2.battleId, boardNumber: bd.boardNumber, sessionId: loseStart.data.sessionId },
+      });
+    }
+    // Check that submitting the remaining boards on s2 up to 5 completes s2 without waiting 30m
+    for (const bd of s2Boards.slice(3)) {
+      const pWin = d2[bd.boardNumber - 1];
+      const pLose = d3[bd.boardNumber - 1];
+      const gEndpoint = bd.gameType === 'moj_broj' ? 'moj-broj' : bd.gameType;
+      const winStart = await api(`/api/game/${gEndpoint}/start`, {
+        token: `token_${pWin}`,
+        body: { mode: 'battle', battleId: s2.battleId, boardNumber: bd.boardNumber },
+      });
+      const loseStart = await api(`/api/game/${gEndpoint}/start`, {
+        token: `token_${pLose}`,
+        body: { mode: 'battle', battleId: s2.battleId, boardNumber: bd.boardNumber },
+      });
+      if (bd.gameType === 'moj_broj') {
+        const nums = winStart.data.numbers as number[];
+        await api('/api/game/moj-broj/submit', { token: `token_${pWin}`, body: { sessionId: winStart.data.sessionId, expression: `${nums[0]} + ${nums[1]}` } });
+        await api('/api/game/moj-broj/submit', { token: `token_${pLose}`, body: { sessionId: loseStart.data.sessionId, expression: '1' } });
+      } else {
+        const finishUrl = bd.gameType === 'slagalica' ? '/api/game/slagalica/submit' : `/api/game/${gEndpoint}/finish`;
+        await api(finishUrl, { token: `token_${pWin}`, body: { sessionId: winStart.data.sessionId, ...(bd.gameType === 'slagalica' ? { word: '' } : {}) } });
+        await api(finishUrl, { token: `token_${pLose}`, body: { sessionId: loseStart.data.sessionId, ...(bd.gameType === 'slagalica' ? { word: '' } : {}) } });
+      }
+      await api('/api/battle/submit-board', {
+        token: `token_${pWin}`,
+        body: { battleId: s2.battleId, boardNumber: bd.boardNumber, sessionId: winStart.data.sessionId },
+      });
+      await api('/api/battle/submit-board', {
+        token: `token_${pLose}`,
+        body: { battleId: s2.battleId, boardNumber: bd.boardNumber, sessionId: loseStart.data.sessionId },
+      });
+    }
+    expect(store.battles.get(s2.battleId!)!.status).toBe('completed');
+    // Now finish s1 via timeout finalize (both winners known -> final created immediately by finalize)
+    fakeNow += BATTLE_ACTIVE_DURATION_MS + BATTLE_END_GRACE_MS + 1000;
+    await api('/api/battle/finalize', { token: `token_${d1[0]}`, body: { battleId: s1.battleId } });
+    const postSubFin = (await api('/api/playoff/current', { method: 'GET' }))
+      .data.tournament as PlayoffTournamentDoc;
+    const finCreated = postSubFin.matches.find((m) => m.matchId === 'final_1')!;
+    expect(finCreated.status).toBe('lineup');
+    expect(finCreated.battleId).toBeTruthy();
+    expect(store.battles.has(finCreated.battleId!)).toBe(true);
+  });
+
+  it('grants full 30 minutes when playoff match activates late after scheduledStartAt', async () => {
+    const c1 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'late_c1', facultyId: 'ftn', points: 900 }),
+    );
+    const c2 = seedClanWithMembers(
+      store,
+      makeClan({ id: 'late_c2', facultyId: 'pmf', points: 800 }),
+    );
+
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
+    const fin = t0.matches.find((m) => m.matchId === 'final_1')!;
+    const battleId = fin.battleId!;
+
+    for (let b = 1; b <= 5; b++) {
+      await api('/api/battle/claim-board', { token: `token_${c1[b - 1]}`, body: { battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${c2[b - 1]}`, body: { battleId, boardNumber: b } });
+    }
+
+    // Activate 25 minutes late (Saturday 20:25 instead of 20:00)
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 25);
+    const syncRes = await api('/api/playoff/current', {
+      method: 'POST',
+      token: `token_${c1[0]}`,
+    });
+    expect(syncRes.status).toBe(200);
+
+    const lateBattle = store.battles.get(battleId)!;
+    expect(lateBattle.status).toBe('active');
+    expect(lateBattle.startedAt).toBe(new Date(fakeNow).toISOString());
+    expect(lateBattle.endsAt).toBe(new Date(fakeNow + BATTLE_ACTIVE_DURATION_MS).toISOString());
+
+    // At 20:45 (past nominal 20:30, but 10 min left of actual 20:55 end), player can start & submit
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 45);
+    const boards = Array.from(store.boards.get(battleId)!.values());
+    const mbBoard = boards.find((b) => b.gameType === 'moj_broj')!;
+    const startRes = await api('/api/game/moj-broj/start', {
+      token: `token_${c1[mbBoard.boardNumber - 1]}`,
+      body: { mode: 'battle', battleId, boardNumber: mbBoard.boardNumber },
+    });
+    expect(startRes.status).toBe(200);
+    const nums = startRes.data.numbers as number[];
+    const submitRes = await api('/api/game/moj-broj/submit', {
+      token: `token_${c1[mbBoard.boardNumber - 1]}`,
+      body: { sessionId: startRes.data.sessionId, expression: `${nums[0]} + ${nums[1]}` },
+    });
+    expect(submitRes.status).toBe(200);
+  });
+
+  it('shifts scheduledStartAt by +10 min when next-round match is created < 10 min before or after nominal round start', async () => {
+    const c1 = seedClanWithMembers(store, makeClan({ id: 'sh_1', facultyId: 'ftn', points: 900 }));
+    const c2 = seedClanWithMembers(store, makeClan({ id: 'sh_2', facultyId: 'pmf', points: 800 }));
+    const c3 = seedClanWithMembers(store, makeClan({ id: 'sh_3', facultyId: 'mfns', points: 700 }));
+    const c4 = seedClanWithMembers(store, makeClan({ id: 'sh_4', facultyId: 'pfns', points: 600 }));
+
+    const t0 = (await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` }))
+      .data.tournament as PlayoffTournamentDoc;
+    const sf1 = t0.matches.find((m) => m.matchId === 'sf_1')!;
+    const sf2 = t0.matches.find((m) => m.matchId === 'sf_2')!;
+
+    for (let b = 1; b <= 5; b++) {
+      await api('/api/battle/claim-board', { token: `token_${c1[b - 1]}`, body: { battleId: sf1.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${c4[b - 1]}`, body: { battleId: sf1.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${c2[b - 1]}`, body: { battleId: sf2.battleId, boardNumber: b } });
+      await api('/api/battle/claim-board', { token: `token_${c3[b - 1]}`, body: { battleId: sf2.battleId, boardNumber: b } });
+    }
+
+    // Start SF late at 19:25 (so endsAt = 19:55)
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 25);
+    await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
+
+    // Finish SF at 19:55:06 (4 min 54 sec before Final nominal 20:00 -> < 10 min!)
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 19, 55, 6);
+    const createdAtMs = fakeNow;
+    const resAt1955 = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
+    const tAt1955 = resAt1955.data.tournament as PlayoffTournamentDoc;
+    const finalCreated = tAt1955.matches.find((m) => m.matchId === 'final_1')!;
+
+    const expectedShiftedMs = createdAtMs + PLAYOFF_MIN_LINEUP_MS;
+    expect(finalCreated.status).toBe('lineup');
+    expect(finalCreated.scheduledStartAt).toBe(new Date(expectedShiftedMs).toISOString());
+    expect(finalCreated.windowLabel).toBe('Subota 20:05');
+    expect(store.battles.get(finalCreated.battleId!)!.lineupExpiresAt).toBe(
+      new Date(expectedShiftedMs).toISOString(),
+    );
+
+    // At nominal Final start 20:00, match MUST NOT forfeit — clans can still claim boards!
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 0);
+    const resAt2000 = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
+    const finalAt2000 = (resAt2000.data.tournament as PlayoffTournamentDoc).matches.find(
+      (m) => m.matchId === 'final_1',
+    )!;
+    expect(finalAt2000.status).toBe('lineup');
+    expect(finalAt2000.forfeit).toBeFalsy();
+
+    // Claim only on champion side at 20:02 (within shifted lineup window)
+    fakeNow = belgradeLocalToUtcMs(2026, 12, 19, 20, 2);
+    const claimBeforeShifted = await api('/api/battle/claim-board', {
+      token: `token_${c1[0]}`,
+      body: { battleId: finalCreated.battleId, boardNumber: 1 },
+    });
+    expect(claimBeforeShifted.status).toBe(200);
+
+    // Only once shifted start time (20:05:06) passes does forfeit occur
+    fakeNow = expectedShiftedMs + 1000;
+    const resAfterShift = await api('/api/playoff/current', { method: 'POST', token: `token_${c1[0]}` });
+    const finalAfterShift = (resAfterShift.data.tournament as PlayoffTournamentDoc).matches.find(
+      (m) => m.matchId === 'final_1',
+    )!;
+    expect(finalAfterShift.status).toBe('completed');
+    expect(finalAfterShift.forfeit).toBe(true);
+  });
+
+  it('verifies api/index.mjs is freshly built from current server/vercelHandler.ts source', async () => {
+    const apiBundlePath = path.resolve(process.cwd(), 'api/index.mjs');
+    const existingBytes = fs.readFileSync(apiBundlePath);
+    const existingHash = crypto.createHash('sha256').update(existingBytes).digest('hex');
+
+    const built = await esbuild.build({
+      entryPoints: [path.resolve(process.cwd(), 'server/vercelHandler.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      packages: 'external',
+      outfile: apiBundlePath,
+      write: false,
+    });
+    const builtBytes = built.outputFiles[0]?.contents;
+    expect(builtBytes).toBeDefined();
+    const freshHash = crypto.createHash('sha256').update(builtBytes!).digest('hex');
+
+    expect(existingHash).toBe(freshHash);
   });
 
   it('enforces client read-only access on playoff_tournaments in firestore.rules', () => {

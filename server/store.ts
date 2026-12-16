@@ -63,6 +63,7 @@ import {
   getPlayoffBattleId,
   propagateBracketSlots,
   resolveHigherSeedClanId,
+  resolvePlayoffMatchStartTiming,
 } from './playoffLogic.ts';
 
 export { HttpError };
@@ -323,6 +324,7 @@ export interface ServerStore {
     timeMs: number;
   }>;
 
+  getCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc>;
   syncCurrentPlayoff(nowMs: number): Promise<PlayoffTournamentDoc>;
 }
 
@@ -684,6 +686,14 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const userRef = db.collection('users_public').doc(callerUid);
 
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data() as ClanBattleDoc;
+        if (preBattle.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
+
       const outcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
           battleRef.collection('boards').doc(String(n)),
@@ -855,6 +865,14 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const userRef = db.collection('users_public').doc(callerUid);
 
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data() as ClanBattleDoc;
+        if (preBattle.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
+
       const outcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
           battleRef.collection('boards').doc(String(n)),
@@ -970,6 +988,45 @@ export function createFirestoreStore(db: Firestore): ServerStore {
 
     async finalizeBattle(battleId, nowMs) {
       const battleRef = db.collection('clan_battles').doc(battleId);
+
+      const preSnap = await battleRef.get();
+      if (!preSnap.exists) {
+        throw new HttpError(404, 'Bitka nije pronađena.');
+      }
+      const preBattle = preSnap.data() as ClanBattleDoc;
+      if (preBattle.isPlayoff) {
+        const wasAlreadyFinalized = Boolean(
+          preBattle.finalizedAt ||
+            preBattle.status === 'completed' ||
+            preBattle.status === 'expired' ||
+            preBattle.status === 'cancelled',
+        );
+        await this.syncCurrentPlayoff(nowMs);
+        const boardRefs = [1, 2, 3, 4, 5].map((n) =>
+          battleRef.collection('boards').doc(String(n)),
+        );
+        const [freshBattleSnap, ...freshBoardSnaps] = await Promise.all([
+          battleRef.get(),
+          ...boardRefs.map((r) => r.get()),
+        ]);
+        const freshBattle = (
+          freshBattleSnap.exists ? freshBattleSnap.data() : preBattle
+        ) as ClanBattleDoc;
+        const freshBoards = freshBoardSnaps
+          .filter((s) => s.exists)
+          .map((s) => s.data() as BattleBoardDoc);
+        const isNowFinalized = Boolean(
+          freshBattle.finalizedAt ||
+            freshBattle.status === 'completed' ||
+            freshBattle.status === 'expired' ||
+            freshBattle.status === 'cancelled',
+        );
+        return {
+          battle: freshBattle,
+          boards: freshBoards,
+          finalized: !wasAlreadyFinalized && isNowFinalized,
+        };
+      }
 
       return db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
@@ -1160,6 +1217,14 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const boardRef = battleRef.collection('boards').doc(String(boardNumber));
       const userRef = db.collection('users_public').doc(uid);
+
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data() as ClanBattleDoc;
+        if (preBattle.isPlayoff && (preBattle.status === 'lineup' || preBattle.status === 'active')) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
 
       const [battleSnap, boardSnap, userSnap] = await Promise.all([
         battleRef.get(),
@@ -1380,6 +1445,14 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       const battleRef = db.collection('clan_battles').doc(battleId);
       const userRef = db.collection('users_public').doc(callerUid);
 
+      const preBattleSnap = await battleRef.get();
+      if (preBattleSnap.exists) {
+        const preBattle = preBattleSnap.data() as ClanBattleDoc;
+        if (preBattle.isPlayoff && preBattle.status === 'lineup') {
+          await this.syncCurrentPlayoff(nowMs);
+        }
+      }
+
       const txOutcome = await db.runTransaction(async (tx) => {
         const boardRefs = [1, 2, 3, 4, 5].map((n) =>
           battleRef.collection('boards').doc(String(n)),
@@ -1570,7 +1643,10 @@ export function createFirestoreStore(db: Firestore): ServerStore {
             writePlayerAwards(tx, expiredAwards, expiredAwardTargets, nowMs);
           }
 
-          return { expiredError: 'Vreme za ovu bitku (30 minuta) je isteklo.' };
+          return {
+            expiredError: 'Vreme za ovu bitku (30 minuta) je isteklo.',
+            syncPlayoffAfter: Boolean(battle.isPlayoff),
+          };
         }
 
         const targetIdx = boardNumber - 1;
@@ -1865,16 +1941,60 @@ export function createFirestoreStore(db: Firestore): ServerStore {
       });
 
       if ('expiredError' in txOutcome && txOutcome.expiredError) {
+        if ('syncPlayoffAfter' in txOutcome && txOutcome.syncPlayoffAfter) {
+          await this.syncCurrentPlayoff(nowMs);
+        }
         throw new HttpError(400, txOutcome.expiredError);
       }
 
-      return txOutcome as {
+      const result = txOutcome as {
         battle: ClanBattleDoc;
         board: BattleBoardDoc;
         wonBoard?: boolean;
         points: number;
         timeMs: number;
       };
+
+      if (
+        result.battle.isPlayoff &&
+        (result.battle.status === 'completed' ||
+          result.battle.status === 'expired' ||
+          Boolean(result.battle.finalizedAt))
+      ) {
+        await this.syncCurrentPlayoff(nowMs);
+        const freshSnap = await battleRef.get();
+        if (freshSnap.exists) {
+          result.battle = freshSnap.data() as ClanBattleDoc;
+        }
+      }
+
+      return result;
+    },
+
+    async getCurrentPlayoff(nowMs) {
+      const thisWeek = getWeeklyPlayoffSchedule(nowMs);
+      const prevWeek = getWeeklyPlayoffSchedule(thisWeek.prevWeekRefMs);
+
+      const thisSnap = await db.collection('playoff_tournaments').doc(thisWeek.weekId).get();
+      if (thisSnap.exists) {
+        return thisSnap.data() as PlayoffTournamentDoc;
+      }
+
+      if (nowMs < thisWeek.lockAtMs) {
+        const prevSnap = await db.collection('playoff_tournaments').doc(prevWeek.weekId).get();
+        if (prevSnap.exists) {
+          const prevData = prevSnap.data() as PlayoffTournamentDoc;
+          if (prevData.status === 'completed') {
+            return {
+              ...prevData,
+              nextWeekId: thisWeek.weekId,
+              nextLockAt: thisWeek.lockAtIso,
+            };
+          }
+        }
+      }
+
+      return buildUpcomingPlayoffShell(thisWeek);
     },
 
     async syncCurrentPlayoff(nowMs) {
@@ -2043,12 +2163,16 @@ export function createFirestoreStore(db: Firestore): ServerStore {
                 const clanB = clansMap.get(m.clanBId);
                 if (!clanA || !clanB) continue;
 
+                const timing = resolvePlayoffMatchStartTiming(round, roundStartMs, nowMs);
+                m.scheduledStartAt = timing.scheduledStartIso;
+                m.windowLabel = timing.windowLabel;
+
                 const payload = buildPlayoffBattlePayload({
                   weekId: schedule.weekId,
                   match: m,
                   clanA,
                   clanB,
-                  scheduledStartMs: roundStartMs,
+                  scheduledStartMs: timing.scheduledStartMs,
                   createdAtMs: nowMs,
                 });
                 battle = payload.battle;
@@ -2073,8 +2197,8 @@ export function createFirestoreStore(db: Firestore): ServerStore {
                     boards.length === 5 && boards.every((bd) => Boolean(bd.defenderUserId));
 
                   if (cReady && dReady) {
-                    const startedAt = new Date(schedMs).toISOString();
-                    const endsAt = new Date(schedMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
+                    const startedAt = new Date(nowMs).toISOString();
+                    const endsAt = new Date(nowMs + BATTLE_ACTIVE_DURATION_MS).toISOString();
                     battle = {
                       ...battle,
                       status: 'active',

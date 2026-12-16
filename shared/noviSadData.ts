@@ -473,6 +473,7 @@ export const PLAYOFF_SCHEDULE = {
 export const PLAYOFF_MIN_CLAN_MEMBERS = 5;
 export const PLAYOFF_MAX_CLANS = 8;
 export const PLAYOFF_MIN_CLANS = 2;
+export const PLAYOFF_MIN_LINEUP_MS = 10 * 60 * 1000; // 10 minuta minimalno za biranje tabli
 
 export const PLAYOFF_PRIZES = {
   winner: 100,
@@ -656,4 +657,18 @@ export function getPlayoffRoundWindowLabel(round: 'quarterfinal' | 'semifinal' |
   return `Subota ${formatTimeHHMM(PLAYOFF_SCHEDULE.finalHour, PLAYOFF_SCHEDULE.finalMinute)}`;
 }
 
+const SERBIAN_WEEKDAY_LABELS: Record<number, string> = {
+  1: 'Ponedeljak',
+  2: 'Utorak',
+  3: 'Sreda',
+  4: 'Četvrtak',
+  5: 'Petak',
+  6: 'Subota',
+  7: 'Nedelja',
+};
 
+export function formatPlayoffTimeLabel(ms: number): string {
+  const p = getBelgradeWallClockParts(ms);
+  const day = SERBIAN_WEEKDAY_LABELS[p.isoWeekday] ?? 'Subota';
+  return `${day} ${formatTimeHHMM(p.hour, p.minute)}`;
+}

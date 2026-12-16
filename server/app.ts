@@ -392,14 +392,14 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
 
   app.get('/api/playoff/current', playoffRateLimit, async (_req, res) => {
     try {
-      const tournament = await options.store.syncCurrentPlayoff(now());
+      const tournament = await options.store.getCurrentPlayoff(now());
       res.json({ tournament });
     } catch (err) {
       sendError(res, err, 'Greška pri učitavanju Playoff turnira.');
     }
   });
 
-  app.post('/api/playoff/current', playoffRateLimit, async (_req, res) => {
+  app.post('/api/playoff/current', requireAuth, playoffRateLimit, async (_req: AuthenticatedRequest, res) => {
     try {
       const tournament = await options.store.syncCurrentPlayoff(now());
       res.json({ tournament });
