@@ -365,6 +365,8 @@ export default function App() {
 
   async function handleLogout() {
     await signOut(auth);
+    setNeedsOnboarding(false);
+    setProfile(null);
     setActiveTab('map');
   }
 
@@ -724,6 +726,7 @@ export default function App() {
         <OnboardingModal
           existingClans={clans}
           onComplete={handleCompleteOnboarding}
+          onCancel={handleLogout}
         />
       )}
 
