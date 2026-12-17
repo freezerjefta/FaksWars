@@ -426,5 +426,32 @@ service cloud.firestore {
       allow list: if true;
       allow write: if false;
     }
+
+    // -------------------------------------------------------------------------
+    // Friendly 1v1 Duels & Head-to-Head Records (Participants read-only; server writes only)
+    // -------------------------------------------------------------------------
+    match /friendly_duels/{duelId} {
+      allow get: if isSignedIn() && isValidId(duelId) && (request.auth.uid in existing().participantUids);
+      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
+      allow create, update, delete: if false;
+    }
+
+    match /friendly_duels/{duelId}/boards/{boardNumber} {
+      allow get: if isSignedIn() && isValidId(duelId) && isValidId(boardNumber)
+        && (request.auth.uid in get(/databases/$(database)/documents/friendly_duels/$(duelId)).data.participantUids);
+      allow list: if isSignedIn() && isValidId(duelId)
+        && (request.auth.uid in get(/databases/$(database)/documents/friendly_duels/$(duelId)).data.participantUids);
+      allow create, update, delete: if false;
+    }
+
+    match /friendly_duels/{duelId}/private_scores/{boardNumber} {
+      allow read, write: if false;
+    }
+
+    match /duel_records/{pairId} {
+      allow get: if isSignedIn() && isValidId(pairId) && (request.auth.uid in existing().participantUids);
+      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
+      allow create, update, delete: if false;
+    }
   }
 }

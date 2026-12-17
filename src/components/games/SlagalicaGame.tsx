@@ -5,7 +5,7 @@ import { soundFx } from '../../utils/soundFx';
 import type { GameFinishResult } from './MiniGameArena';
 
 interface Props {
-  battleContext?: { battleId: string; boardNumber: number };
+  battleContext?: { battleId?: string; duelId?: string; boardNumber: number };
   onComplete: (result: GameFinishResult) => void;
 }
 

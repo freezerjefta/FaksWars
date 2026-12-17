@@ -18,7 +18,7 @@ export interface GameFinishResult {
 
 interface Props {
   gameType: MiniGameType;
-  battleContext?: { battleId: string; boardNumber: number };
+  battleContext?: { battleId?: string; duelId?: string; boardNumber: number };
   contextTitle: string;
   onFinish: (result: GameFinishResult) => Promise<void> | void;
   onClose: () => void;

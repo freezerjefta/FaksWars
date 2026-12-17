@@ -34,7 +34,9 @@ import type {
   ClanDoc,
   ClanMemberDoc,
   CrestConfig,
+  DuelRecordDoc,
   FacultyFirestoreState,
+  FriendlyDuelDoc,
   FriendshipDoc,
   PlayoffTournamentDoc,
   StudyYear,
@@ -587,4 +589,165 @@ export function subscribePlayoffTournament(
       onError?.(err);
     },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Friendly 1v1 Duels (Zero points / XP / stats side effects)
+// ---------------------------------------------------------------------------
+export function subscribeMyFriendlyDuels(
+  uid: string,
+  onData: (duels: FriendlyDuelDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendly_duels'),
+    where('participantUids', 'array-contains', uid),
+    orderBy('createdAtMs', 'desc'),
+    limit(30),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as FriendlyDuelDoc)
+        .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+      onData(list);
+    },
+    (err) => {
+      console.error('subscribeMyFriendlyDuels error:', err);
+      onError?.(err);
+    },
+  );
+}
+
+export function subscribeFriendlyDuel(
+  duelId: string,
+  onData: (duel: FriendlyDuelDoc | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'friendly_duels', duelId),
+    (snap) => {
+      onData(snap.exists() ? (snap.data() as FriendlyDuelDoc) : null);
+    },
+    (err) => {
+      console.error(`subscribeFriendlyDuel(${duelId}) error:`, err);
+      onError?.(err);
+    },
+  );
+}
+
+export function subscribeFriendlyDuelBoards(
+  duelId: string,
+  onData: (boards: BattleBoardDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendly_duels', duelId, 'boards'),
+    orderBy('boardNumber', 'asc'),
+    limit(5),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as BattleBoardDoc));
+    },
+    (err) => {
+      console.error(`subscribeFriendlyDuelBoards(${duelId}) error:`, err);
+      onError?.(err);
+    },
+  );
+}
+
+export function subscribeMyDuelRecords(
+  uid: string,
+  onData: (records: DuelRecordDoc[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'duel_records'),
+    where('participantUids', 'array-contains', uid),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as DuelRecordDoc));
+    },
+    (err) => {
+      console.error('subscribeMyDuelRecords error:', err);
+      onError?.(err);
+    },
+  );
+}
+
+export async function createFriendlyDuel(
+  targetUid: string,
+): Promise<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }>('/api/duel/create', {
+    method: 'POST',
+    body: JSON.stringify({ targetUid }),
+  });
+}
+
+export async function acceptFriendlyDuel(
+  duelId: string,
+): Promise<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }>('/api/duel/accept', {
+    method: 'POST',
+    body: JSON.stringify({ duelId }),
+  });
+}
+
+export async function declineFriendlyDuel(
+  duelId: string,
+): Promise<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }>('/api/duel/decline', {
+    method: 'POST',
+    body: JSON.stringify({ duelId }),
+  });
+}
+
+export async function cancelFriendlyDuel(
+  duelId: string,
+): Promise<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }> {
+  return apiFetch<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[] }>('/api/duel/cancel', {
+    method: 'POST',
+    body: JSON.stringify({ duelId }),
+  });
+}
+
+export async function finalizeFriendlyDuel(
+  duelId: string,
+): Promise<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[]; finalized: boolean }> {
+  return apiFetch<{ duel: FriendlyDuelDoc; boards: BattleBoardDoc[]; finalized: boolean }>(
+    '/api/duel/finalize',
+    {
+      method: 'POST',
+      body: JSON.stringify({ duelId }),
+    },
+  );
+}
+
+export async function submitFriendlyDuelBoardScore(params: {
+  duelId: string;
+  boardNumber: number;
+  sessionId: string;
+}): Promise<{
+  duel: FriendlyDuelDoc;
+  board: BattleBoardDoc;
+  wonBoard?: boolean;
+  points: number;
+  timeMs: number;
+}> {
+  return apiFetch<{
+    duel: FriendlyDuelDoc;
+    board: BattleBoardDoc;
+    wonBoard?: boolean;
+    points: number;
+    timeMs: number;
+  }>('/api/duel/submit-board', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }

@@ -194,6 +194,56 @@ export interface BattleBoardDoc {
   updatedAt?: unknown;
 }
 
+export type FriendlyDuelStatus =
+  | 'pending'
+  | 'active'
+  | 'completed'
+  | 'expired'
+  | 'declined'
+  | 'cancelled';
+
+export interface FriendlyDuelDoc {
+  id: string;
+  pairId: string;
+  participantUids: [string, string];
+  challengerUid: string;
+  challengerUsername: string;
+  challengerAvatarConfig: AvatarConfig;
+  defenderUid: string;
+  defenderUsername: string;
+  defenderAvatarConfig: AvatarConfig;
+  status: FriendlyDuelStatus;
+  challengerScore: number;
+  defenderScore: number;
+  challengerTotalPoints?: number;
+  defenderTotalPoints?: number;
+  challengerTotalTimeMs?: number;
+  defenderTotalTimeMs?: number;
+  winnerSide: 'pending' | 'challenger' | 'defender' | 'draw';
+  winnerUid: string;
+  inviteExpiresAt: string;
+  inviteExpiresAtMs: number;
+  startedAt?: string;
+  endsAt?: string;
+  endsAtMs?: number;
+  finalizedAt?: string;
+  createdAtMs: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface DuelRecordDoc {
+  id: string;
+  uidA: string;
+  uidB: string;
+  participantUids: [string, string];
+  winsA: number;
+  winsB: number;
+  draws: number;
+  totalDuels: number;
+  updatedAt?: unknown;
+}
+
 export interface PlayoffParticipantSeed {
   seed: number;
   clanId: string;

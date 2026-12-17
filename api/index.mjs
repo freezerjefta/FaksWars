@@ -207,6 +207,11 @@ var BATTLE_ACTIVE_DURATION_MS = 30 * 60 * 1e3;
 var BATTLE_END_GRACE_MS = 5 * 1e3;
 var BATTLE_MIN_START_REMAINING_MS = 20 * 1e3;
 var BATTLE_ENDING_WARNING_MS = 2 * 60 * 1e3;
+var FRIENDLY_DUEL_INVITE_TTL_MS = 24 * 60 * 60 * 1e3;
+var FRIENDLY_DUEL_MAX_PENDING_SENT = 5;
+function getCanonicalPairId(uidA, uidB) {
+  return [uidA, uidB].sort().join("_");
+}
 function calculateBattlePoints(winnerYear, loserYear) {
   const baseByLoserYear = {
     1: 100,
@@ -1978,6 +1983,89 @@ function createFirestoreContentProvider(db) {
       cached = null;
     }
   };
+}
+
+// server/duelLogic.ts
+function getDuelEndsAtMs(duel) {
+  if (typeof duel.endsAtMs === "number" && Number.isFinite(duel.endsAtMs)) {
+    return duel.endsAtMs;
+  }
+  if (duel.endsAt) {
+    const parsed = new Date(duel.endsAt).getTime();
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+function getDuelInviteExpiresAtMs(duel) {
+  if (typeof duel.inviteExpiresAtMs === "number" && Number.isFinite(duel.inviteExpiresAtMs)) {
+    return duel.inviteExpiresAtMs;
+  }
+  const parsed = new Date(duel.inviteExpiresAt).getTime();
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+function resolveDuelFinalSummary(duel, resolvedBoards) {
+  let challengerScore = 0;
+  let defenderScore = 0;
+  let challengerTotalPoints = 0;
+  let defenderTotalPoints = 0;
+  let challengerTotalTimeMs = 0;
+  let defenderTotalTimeMs = 0;
+  for (const b of resolvedBoards) {
+    if (b.winnerSide === "challenger") challengerScore += 1;
+    if (b.winnerSide === "defender") defenderScore += 1;
+    challengerTotalPoints += b.challengerPoints ?? 0;
+    defenderTotalPoints += b.defenderPoints ?? 0;
+    challengerTotalTimeMs += b.challengerTimeMs ?? 0;
+    defenderTotalTimeMs += b.defenderTimeMs ?? 0;
+  }
+  let winnerSide = "draw";
+  if (challengerScore !== defenderScore) {
+    winnerSide = challengerScore > defenderScore ? "challenger" : "defender";
+  } else if (challengerTotalPoints !== defenderTotalPoints) {
+    winnerSide = challengerTotalPoints > defenderTotalPoints ? "challenger" : "defender";
+  } else if ((challengerTotalTimeMs > 0 || defenderTotalTimeMs > 0) && challengerTotalTimeMs !== defenderTotalTimeMs) {
+    if (challengerTotalTimeMs > 0 && defenderTotalTimeMs > 0) {
+      winnerSide = challengerTotalTimeMs < defenderTotalTimeMs ? "challenger" : "defender";
+    } else {
+      winnerSide = challengerTotalTimeMs > 0 ? "challenger" : "defender";
+    }
+  }
+  const winnerUid = winnerSide === "challenger" ? duel.challengerUid : winnerSide === "defender" ? duel.defenderUid : "";
+  return {
+    challengerScore,
+    defenderScore,
+    challengerTotalPoints,
+    defenderTotalPoints,
+    challengerTotalTimeMs,
+    defenderTotalTimeMs,
+    winnerSide,
+    winnerUid
+  };
+}
+function computeUpdatedDuelRecord(existing, pairId, winnerUid, uid1, uid2) {
+  const [uidA, uidB] = [uid1, uid2].sort();
+  const base = existing ? { ...existing } : {
+    id: pairId,
+    uidA,
+    uidB,
+    participantUids: [uidA, uidB],
+    winsA: 0,
+    winsB: 0,
+    draws: 0,
+    totalDuels: 0
+  };
+  const next = {
+    ...base,
+    id: pairId,
+    uidA,
+    uidB,
+    participantUids: [uidA, uidB],
+    totalDuels: (base.totalDuels ?? 0) + 1,
+    winsA: (base.winsA ?? 0) + (winnerUid === uidA ? 1 : 0),
+    winsB: (base.winsB ?? 0) + (winnerUid === uidB ? 1 : 0),
+    draws: (base.draws ?? 0) + (!winnerUid ? 1 : 0)
+  };
+  return next;
 }
 
 // server/playoffLogic.ts
@@ -4345,6 +4433,780 @@ function createFirestoreStore(db) {
         };
       }
       return buildUpcomingPlayoffShell(thisWeek);
+    },
+    async createDuel({ callerUid, targetUid }, nowMs) {
+      if (!targetUid || targetUid === callerUid) {
+        throw new HttpError(400, "Ne mo\u017Ee\u0161 izazvati samog sebe na duel.");
+      }
+      const pairId = getCanonicalPairId(callerUid, targetUid);
+      const callerRef = db.collection("users_public").doc(callerUid);
+      const targetRef = db.collection("users_public").doc(targetUid);
+      const friendshipRef = db.collection("friendships").doc(pairId);
+      const pairDuelsQuery = db.collection("friendly_duels").where("pairId", "==", pairId);
+      const challengerDuelsQuery = db.collection("friendly_duels").where("challengerUid", "==", callerUid);
+      const duelRecordRef = db.collection("duel_records").doc(pairId);
+      const outcome = await db.runTransaction(async (tx) => {
+        const [
+          callerSnap,
+          targetSnap,
+          friendshipSnap,
+          pairDuelsSnap,
+          challengerDuelsSnap,
+          duelRecordSnap
+        ] = await Promise.all([
+          tx.get(callerRef),
+          tx.get(targetRef),
+          tx.get(friendshipRef),
+          tx.get(pairDuelsQuery),
+          tx.get(challengerDuelsQuery),
+          tx.get(duelRecordRef)
+        ]);
+        if (!callerSnap.exists || !targetSnap.exists) {
+          throw new HttpError(404, "Profil igra\u010Da nije prona\u0111en.");
+        }
+        if (!friendshipSnap.exists) {
+          throw new HttpError(403, "Mo\u017Ee\u0161 izazvati samo prihva\u0107enog prijatelja.");
+        }
+        const friendship = friendshipSnap.data();
+        if (friendship.status !== "accepted") {
+          throw new HttpError(403, "Prijateljstvo mora biti prihva\u0107eno pre slanja poziva za duel.");
+        }
+        const caller = callerSnap.data();
+        const target = targetSnap.data();
+        const staleActivePairDocs = pairDuelsSnap.docs.filter((docSnap) => {
+          const d = docSnap.data();
+          return d.status === "active" && nowMs >= getDuelEndsAtMs(d) + BATTLE_END_GRACE_MS;
+        });
+        const staleBoardsByDuel = /* @__PURE__ */ new Map();
+        if (staleActivePairDocs.length > 0) {
+          const readList = await Promise.all(
+            staleActivePairDocs.map(async (docSnap) => {
+              const dRef = db.collection("friendly_duels").doc(docSnap.id);
+              const bRefs = [1, 2, 3, 4, 5].map((n) => dRef.collection("boards").doc(String(n)));
+              const pRefs = [1, 2, 3, 4, 5].map(
+                (n) => dRef.collection("private_scores").doc(String(n))
+              );
+              const snaps = await Promise.all([
+                ...bRefs.map((r) => tx.get(r)),
+                ...pRefs.map((r) => tx.get(r))
+              ]);
+              return {
+                duelId: docSnap.id,
+                boardSnaps: snaps.slice(0, 5),
+                privateSnaps: snaps.slice(5, 10)
+              };
+            })
+          );
+          for (const entry of readList) {
+            staleBoardsByDuel.set(entry.duelId, {
+              boardSnaps: entry.boardSnaps,
+              privateSnaps: entry.privateSnaps
+            });
+          }
+        }
+        let currentRecord = duelRecordSnap.exists ? duelRecordSnap.data() : null;
+        let recordUpdated = false;
+        const finalizedAt = new Date(nowMs).toISOString();
+        const expiredPendingIds = /* @__PURE__ */ new Set();
+        for (const docSnap of staleActivePairDocs) {
+          const d = docSnap.data();
+          const dRef = db.collection("friendly_duels").doc(d.id);
+          const data = staleBoardsByDuel.get(d.id);
+          const existingBoards = (data?.boardSnaps ?? []).filter((s) => s.exists).map((s) => s.data());
+          const privMap = /* @__PURE__ */ new Map();
+          for (const s of data?.privateSnaps ?? []) {
+            if (s.exists) {
+              const ps = s.data();
+              privMap.set(ps.boardNumber, ps);
+            }
+          }
+          const resolved = existingBoards.map(
+            (b) => resolveBoardOutcome(b, false, privMap.get(b.boardNumber))
+          );
+          for (let i = 0; i < (data?.boardSnaps.length ?? 0); i++) {
+            const bSnap = data.boardSnaps[i];
+            if (!bSnap.exists) continue;
+            const prev = bSnap.data();
+            const next = resolved.find((rb) => rb.boardNumber === prev.boardNumber);
+            if (next && prev.status !== "resolved") {
+              tx.update(dRef.collection("boards").doc(String(prev.boardNumber)), {
+                challengerPoints: next.challengerPoints,
+                challengerTimeMs: next.challengerTimeMs,
+                defenderPoints: next.defenderPoints,
+                defenderTimeMs: next.defenderTimeMs,
+                winnerSide: next.winnerSide,
+                status: "resolved",
+                updatedAt: FieldValue.serverTimestamp()
+              });
+            }
+          }
+          const summary = resolveDuelFinalSummary(d, resolved);
+          tx.update(dRef, {
+            challengerScore: summary.challengerScore,
+            defenderScore: summary.defenderScore,
+            challengerTotalPoints: summary.challengerTotalPoints,
+            defenderTotalPoints: summary.defenderTotalPoints,
+            challengerTotalTimeMs: summary.challengerTotalTimeMs,
+            defenderTotalTimeMs: summary.defenderTotalTimeMs,
+            winnerSide: summary.winnerSide,
+            winnerUid: summary.winnerUid,
+            status: "completed",
+            finalizedAt,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          currentRecord = computeUpdatedDuelRecord(
+            currentRecord,
+            pairId,
+            summary.winnerUid,
+            d.challengerUid,
+            d.defenderUid
+          );
+          recordUpdated = true;
+        }
+        if (recordUpdated && currentRecord) {
+          tx.set(duelRecordRef, {
+            ...currentRecord,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+        }
+        const markPendingExpiredIfNeeded = (docSnap) => {
+          const d = docSnap.data();
+          if (d.status !== "pending") return false;
+          if (nowMs < getDuelInviteExpiresAtMs(d)) return false;
+          if (!expiredPendingIds.has(d.id)) {
+            expiredPendingIds.add(d.id);
+            tx.update(db.collection("friendly_duels").doc(d.id), {
+              status: "expired",
+              finalizedAt,
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+          return true;
+        };
+        let hasLivePairDuel = false;
+        for (const docSnap of pairDuelsSnap.docs) {
+          const d = docSnap.data();
+          if (d.status === "pending") {
+            if (!markPendingExpiredIfNeeded(docSnap)) {
+              hasLivePairDuel = true;
+            }
+          } else if (d.status === "active") {
+            if (nowMs < getDuelEndsAtMs(d) + BATTLE_END_GRACE_MS) {
+              hasLivePairDuel = true;
+            }
+          }
+        }
+        let callerPendingCount = 0;
+        for (const docSnap of challengerDuelsSnap.docs) {
+          const d = docSnap.data();
+          if (d.status === "pending") {
+            if (!markPendingExpiredIfNeeded(docSnap)) {
+              callerPendingCount += 1;
+            }
+          }
+        }
+        if (hasLivePairDuel) {
+          return {
+            errorStatus: 409,
+            errorMessage: "Ve\u0107 postoji aktivan duel ili poslat poziv izme\u0111u vas."
+          };
+        }
+        if (callerPendingCount >= FRIENDLY_DUEL_MAX_PENDING_SENT) {
+          return {
+            errorStatus: 429,
+            errorMessage: `Dostigao si maksimum od ${FRIENDLY_DUEL_MAX_PENDING_SENT} poslatih poziva na \u010Dekanju.`
+          };
+        }
+        const duelId = crypto2.randomUUID();
+        const generatedBoards = generateBattleBoardsSeed(duelId);
+        const inviteExpiresAtMs = nowMs + FRIENDLY_DUEL_INVITE_TTL_MS;
+        const inviteExpiresAt = new Date(inviteExpiresAtMs).toISOString();
+        const [uidA, uidB] = [callerUid, targetUid].sort();
+        const duelDoc = {
+          id: duelId,
+          pairId,
+          participantUids: [uidA, uidB],
+          challengerUid: callerUid,
+          challengerUsername: caller.username,
+          challengerAvatarConfig: caller.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+          defenderUid: targetUid,
+          defenderUsername: target.username,
+          defenderAvatarConfig: target.avatarConfig ?? DEFAULT_AVATAR_CONFIG,
+          status: "pending",
+          challengerScore: 0,
+          defenderScore: 0,
+          winnerSide: "pending",
+          winnerUid: "",
+          inviteExpiresAt,
+          inviteExpiresAtMs,
+          createdAtMs: nowMs
+        };
+        const duelRef = db.collection("friendly_duels").doc(duelId);
+        tx.set(duelRef, {
+          ...duelDoc,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        const boardDocs = generatedBoards.map((gb) => {
+          const boardDoc = {
+            boardNumber: gb.boardNumber,
+            gameType: gb.gameType,
+            gameSeed: gb.gameSeed,
+            challengerUserId: callerUid,
+            challengerUsername: caller.username,
+            defenderUserId: targetUid,
+            defenderUsername: target.username,
+            challengerPoints: 0,
+            challengerTimeMs: 0,
+            defenderPoints: 0,
+            defenderTimeMs: 0,
+            winnerSide: "pending",
+            status: "pending"
+          };
+          tx.set(duelRef.collection("boards").doc(String(gb.boardNumber)), {
+            ...boardDoc,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          tx.set(duelRef.collection("private_scores").doc(String(gb.boardNumber)), {
+            boardNumber: gb.boardNumber,
+            challengerPoints: 0,
+            challengerTimeMs: 0,
+            defenderPoints: 0,
+            defenderTimeMs: 0,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return boardDoc;
+        });
+        return { duel: duelDoc, boards: boardDocs };
+      });
+      if ("errorMessage" in outcome && outcome.errorMessage) {
+        throw new HttpError(outcome.errorStatus ?? 400, outcome.errorMessage);
+      }
+      return outcome;
+    },
+    async respondToDuelInvite({ duelId, callerUid, action }, nowMs) {
+      const duelRef = db.collection("friendly_duels").doc(duelId);
+      const outcome = await db.runTransaction(async (tx) => {
+        const boardRefs = [1, 2, 3, 4, 5].map((n) => duelRef.collection("boards").doc(String(n)));
+        const [duelSnap, ...boardSnaps] = await Promise.all([
+          tx.get(duelRef),
+          ...boardRefs.map((r) => tx.get(r))
+        ]);
+        if (!duelSnap.exists) {
+          throw new HttpError(404, "Prijateljski duel nije prona\u0111en.");
+        }
+        const duel = duelSnap.data();
+        const boards = boardSnaps.filter((s) => s.exists).map((s) => s.data());
+        if (duel.challengerUid !== callerUid && duel.defenderUid !== callerUid) {
+          throw new HttpError(403, "Nisi u\u010Desnik ovog duela.");
+        }
+        if (action === "cancel" && duel.challengerUid !== callerUid) {
+          throw new HttpError(403, "Samo izaziva\u010D mo\u017Ee otkazati poziv.");
+        }
+        if ((action === "accept" || action === "decline") && duel.defenderUid !== callerUid) {
+          throw new HttpError(403, "Samo pozvani prijatelj mo\u017Ee prihvatiti ili odbiti duel.");
+        }
+        if (duel.status === "pending" && nowMs >= getDuelInviteExpiresAtMs(duel)) {
+          const finalizedAt2 = new Date(nowMs).toISOString();
+          tx.update(duelRef, {
+            status: "expired",
+            finalizedAt: finalizedAt2,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return {
+            expiredError: "Poziv za prijateljski duel je istekao (va\u017Eio je 24 sata)."
+          };
+        }
+        if (duel.status !== "pending") {
+          throw new HttpError(400, "Ovaj poziv za duel vi\u0161e nije na \u010Dekanju.");
+        }
+        if (action === "accept") {
+          const startedAt = new Date(nowMs).toISOString();
+          const endsAtMs = nowMs + BATTLE_ACTIVE_DURATION_MS;
+          const endsAt = new Date(endsAtMs).toISOString();
+          tx.update(duelRef, {
+            status: "active",
+            startedAt,
+            endsAt,
+            endsAtMs,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return {
+            duel: {
+              ...duel,
+              status: "active",
+              startedAt,
+              endsAt,
+              endsAtMs
+            },
+            boards
+          };
+        }
+        const nextStatus = action === "decline" ? "declined" : "cancelled";
+        const finalizedAt = new Date(nowMs).toISOString();
+        tx.update(duelRef, {
+          status: nextStatus,
+          finalizedAt,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        return {
+          duel: {
+            ...duel,
+            status: nextStatus,
+            finalizedAt
+          },
+          boards
+        };
+      });
+      if ("expiredError" in outcome && outcome.expiredError) {
+        throw new HttpError(400, outcome.expiredError);
+      }
+      return outcome;
+    },
+    async finalizeDuel(duelId, nowMs) {
+      const duelRef = db.collection("friendly_duels").doc(duelId);
+      return db.runTransaction(async (tx) => {
+        const boardRefs = [1, 2, 3, 4, 5].map((n) => duelRef.collection("boards").doc(String(n)));
+        const privRefs = [1, 2, 3, 4, 5].map(
+          (n) => duelRef.collection("private_scores").doc(String(n))
+        );
+        const [duelSnap, ...restSnaps] = await Promise.all([
+          tx.get(duelRef),
+          ...boardRefs.map((r) => tx.get(r)),
+          ...privRefs.map((r) => tx.get(r))
+        ]);
+        if (!duelSnap.exists) {
+          throw new HttpError(404, "Prijateljski duel nije prona\u0111en.");
+        }
+        const duel = duelSnap.data();
+        const boardSnaps = restSnaps.slice(0, 5);
+        const privSnaps = restSnaps.slice(5, 10);
+        const boards = boardSnaps.filter((s) => s.exists).map((s) => s.data());
+        const privMap = /* @__PURE__ */ new Map();
+        for (const s of privSnaps) {
+          if (s.exists) {
+            const ps = s.data();
+            privMap.set(ps.boardNumber, ps);
+          }
+        }
+        if (duel.finalizedAt || duel.status === "completed" || duel.status === "expired" || duel.status === "declined" || duel.status === "cancelled") {
+          return { duel, boards, finalized: false };
+        }
+        if (duel.status === "pending") {
+          if (nowMs < getDuelInviteExpiresAtMs(duel)) {
+            return { duel, boards, finalized: false };
+          }
+          const finalizedAt2 = new Date(nowMs).toISOString();
+          tx.update(duelRef, {
+            status: "expired",
+            finalizedAt: finalizedAt2,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          return {
+            duel: { ...duel, status: "expired", finalizedAt: finalizedAt2 },
+            boards,
+            finalized: true
+          };
+        }
+        const allBoardsPlayed = boards.length === 5 && boards.every((b) => b.status === "resolved");
+        const endsAtMs = getDuelEndsAtMs(duel);
+        if (!allBoardsPlayed && nowMs < endsAtMs + BATTLE_END_GRACE_MS) {
+          return { duel, boards, finalized: false };
+        }
+        const pairId = duel.pairId || getCanonicalPairId(duel.challengerUid, duel.defenderUid);
+        const recordRef = db.collection("duel_records").doc(pairId);
+        const recordSnap = await tx.get(recordRef);
+        const existingRecord = recordSnap.exists ? recordSnap.data() : null;
+        const resolvedBoards = boards.map(
+          (b) => resolveBoardOutcome(b, false, privMap.get(b.boardNumber))
+        );
+        const summary = resolveDuelFinalSummary(duel, resolvedBoards);
+        const finalizedAt = new Date(nowMs).toISOString();
+        for (let i = 0; i < boardSnaps.length; i++) {
+          if (!boardSnaps[i].exists) continue;
+          const prev = boardSnaps[i].data();
+          const next = resolvedBoards.find((rb) => rb.boardNumber === prev.boardNumber);
+          if (next && prev.status !== "resolved") {
+            tx.update(boardRefs[i], {
+              challengerPoints: next.challengerPoints,
+              challengerTimeMs: next.challengerTimeMs,
+              defenderPoints: next.defenderPoints,
+              defenderTimeMs: next.defenderTimeMs,
+              winnerSide: next.winnerSide,
+              status: "resolved",
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+        }
+        tx.update(duelRef, {
+          challengerScore: summary.challengerScore,
+          defenderScore: summary.defenderScore,
+          challengerTotalPoints: summary.challengerTotalPoints,
+          defenderTotalPoints: summary.defenderTotalPoints,
+          challengerTotalTimeMs: summary.challengerTotalTimeMs,
+          defenderTotalTimeMs: summary.defenderTotalTimeMs,
+          winnerSide: summary.winnerSide,
+          winnerUid: summary.winnerUid,
+          status: "completed",
+          finalizedAt,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        const nextRecord = computeUpdatedDuelRecord(
+          existingRecord,
+          pairId,
+          summary.winnerUid,
+          duel.challengerUid,
+          duel.defenderUid
+        );
+        tx.set(recordRef, {
+          ...nextRecord,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        return {
+          duel: {
+            ...duel,
+            challengerScore: summary.challengerScore,
+            defenderScore: summary.defenderScore,
+            challengerTotalPoints: summary.challengerTotalPoints,
+            defenderTotalPoints: summary.defenderTotalPoints,
+            challengerTotalTimeMs: summary.challengerTotalTimeMs,
+            defenderTotalTimeMs: summary.defenderTotalTimeMs,
+            winnerSide: summary.winnerSide,
+            winnerUid: summary.winnerUid,
+            status: "completed",
+            finalizedAt
+          },
+          boards: resolvedBoards,
+          finalized: true
+        };
+      });
+    },
+    async getDuelStartEligibility(duelId, boardNumber, gameType, uid, nowMs) {
+      const duelRef = db.collection("friendly_duels").doc(duelId);
+      const boardRef = duelRef.collection("boards").doc(String(boardNumber));
+      const [duelSnap, boardSnap] = await Promise.all([duelRef.get(), boardRef.get()]);
+      if (!duelSnap.exists) {
+        throw new HttpError(404, "Prijateljski duel nije prona\u0111en.");
+      }
+      if (!boardSnap.exists) {
+        throw new HttpError(404, "Tabla duela nije prona\u0111ena.");
+      }
+      const duel = duelSnap.data();
+      const board = boardSnap.data();
+      if (uid !== duel.challengerUid && uid !== duel.defenderUid) {
+        throw new HttpError(403, "Nisi u\u010Desnik ovog duela.");
+      }
+      if (duel.status === "pending") {
+        if (nowMs >= getDuelInviteExpiresAtMs(duel)) {
+          await this.finalizeDuel(duelId, nowMs);
+          throw new HttpError(400, "Poziv za prijateljski duel je istekao (24 sata).");
+        }
+        throw new HttpError(400, "Duel jo\u0161 nije prihva\u0107en.");
+      }
+      if (duel.status === "active" && nowMs >= getDuelEndsAtMs(duel)) {
+        if (nowMs >= getDuelEndsAtMs(duel) + BATTLE_END_GRACE_MS) {
+          await this.finalizeDuel(duelId, nowMs);
+        }
+        throw new HttpError(400, "Vreme za ovaj duel (30 minuta) je isteklo.");
+      }
+      if (duel.status !== "active") {
+        throw new HttpError(400, "Duel trenutno nije aktivan.");
+      }
+      const duelEndsAtMs = getDuelEndsAtMs(duel);
+      if (duelEndsAtMs - nowMs < BATTLE_MIN_START_REMAINING_MS) {
+        throw new HttpError(400, "Duel se zavr\u0161ava za manje od 20 sekundi.");
+      }
+      if (board.gameType !== gameType) {
+        throw new HttpError(400, "Tip mini-igre ne odgovara izabranoj tabli.");
+      }
+      const canChallenger = uid === duel.challengerUid && (board.status === "pending" || board.status === "defender_done");
+      const canDefender = uid === duel.defenderUid && (board.status === "pending" || board.status === "challenger_done");
+      if (!canChallenger && !canDefender) {
+        throw new HttpError(403, "Ve\u0107 si odigrao ovu tablu duela.");
+      }
+      return {
+        seedKey: `duel_${duelId}_b${boardNumber}`,
+        duelEndsAtMs
+      };
+    },
+    async settleDuelBoard(duelId, boardNumber, sessionId, callerUid, nowMs) {
+      const sessionRef = db.collection("game_sessions").doc(sessionId);
+      const duelRef = db.collection("friendly_duels").doc(duelId);
+      const txOutcome = await db.runTransaction(async (tx) => {
+        const boardRefs = [1, 2, 3, 4, 5].map((n) => duelRef.collection("boards").doc(String(n)));
+        const privRefs = [1, 2, 3, 4, 5].map(
+          (n) => duelRef.collection("private_scores").doc(String(n))
+        );
+        const [sessionSnap, duelSnap, ...restSnaps] = await Promise.all([
+          tx.get(sessionRef),
+          tx.get(duelRef),
+          ...boardRefs.map((r) => tx.get(r)),
+          ...privRefs.map((r) => tx.get(r))
+        ]);
+        const boardSnaps = restSnaps.slice(0, 5);
+        const privSnaps = restSnaps.slice(5, 10);
+        if (!sessionSnap.exists) {
+          throw new HttpError(404, "Sesija igre nije prona\u0111ena.");
+        }
+        if (!duelSnap.exists) {
+          throw new HttpError(404, "Prijateljski duel nije prona\u0111en.");
+        }
+        const session = sessionSnap.data();
+        const duel = duelSnap.data();
+        if (session.uid !== callerUid) {
+          throw new HttpError(403, "Sesija ne pripada prijavljenom igra\u010Du.");
+        }
+        if (!session.finished) {
+          throw new HttpError(400, "Igra jo\u0161 nije zavr\u0161ena.");
+        }
+        if (session.battleSettled) {
+          throw new HttpError(409, "Rezultat ove sesije je ve\u0107 upisan na tablu.");
+        }
+        if (session.mode !== "duel" || session.duelId !== duelId || session.boardNumber !== boardNumber) {
+          throw new HttpError(400, "Sesija ne pripada ovoj tabli duela.");
+        }
+        if (duel.status === "completed" || duel.status === "expired" || duel.status === "declined" || duel.status === "cancelled") {
+          throw new HttpError(400, "Duel je ve\u0107 zavr\u0161en, istekao ili otkazan.");
+        }
+        if (duel.status === "pending") {
+          if (nowMs >= getDuelInviteExpiresAtMs(duel)) {
+            tx.update(duelRef, {
+              status: "expired",
+              finalizedAt: new Date(nowMs).toISOString(),
+              updatedAt: FieldValue.serverTimestamp()
+            });
+            return {
+              expiredError: "Poziv za prijateljski duel je istekao (24 sata)."
+            };
+          }
+          throw new HttpError(400, "Duel jo\u0161 nije prihva\u0107en.");
+        }
+        const pairId = duel.pairId || getCanonicalPairId(duel.challengerUid, duel.defenderUid);
+        const recordRef = db.collection("duel_records").doc(pairId);
+        const recordSnap = await tx.get(recordRef);
+        const existingRecord = recordSnap.exists ? recordSnap.data() : null;
+        const existingBoards = boardSnaps.filter((s) => s.exists).map((s) => s.data());
+        const privMap = /* @__PURE__ */ new Map();
+        for (const s of privSnaps) {
+          if (s.exists) {
+            const ps = s.data();
+            privMap.set(ps.boardNumber, ps);
+          }
+        }
+        const duelEndsAtMs = getDuelEndsAtMs(duel);
+        if (session.startedAt >= duelEndsAtMs || nowMs >= duelEndsAtMs + BATTLE_END_GRACE_MS) {
+          if (nowMs >= duelEndsAtMs + BATTLE_END_GRACE_MS && !duel.finalizedAt) {
+            const resolvedBoards = existingBoards.map(
+              (b) => resolveBoardOutcome(b, false, privMap.get(b.boardNumber))
+            );
+            const summary = resolveDuelFinalSummary(duel, resolvedBoards);
+            const finalizedAt = new Date(nowMs).toISOString();
+            for (let i = 0; i < boardSnaps.length; i++) {
+              if (!boardSnaps[i].exists) continue;
+              const prev = boardSnaps[i].data();
+              const next = resolvedBoards.find((rb) => rb.boardNumber === prev.boardNumber);
+              if (next && prev.status !== "resolved") {
+                tx.update(boardRefs[i], {
+                  challengerPoints: next.challengerPoints,
+                  challengerTimeMs: next.challengerTimeMs,
+                  defenderPoints: next.defenderPoints,
+                  defenderTimeMs: next.defenderTimeMs,
+                  winnerSide: next.winnerSide,
+                  status: "resolved",
+                  updatedAt: FieldValue.serverTimestamp()
+                });
+              }
+            }
+            tx.update(duelRef, {
+              challengerScore: summary.challengerScore,
+              defenderScore: summary.defenderScore,
+              challengerTotalPoints: summary.challengerTotalPoints,
+              defenderTotalPoints: summary.defenderTotalPoints,
+              challengerTotalTimeMs: summary.challengerTotalTimeMs,
+              defenderTotalTimeMs: summary.defenderTotalTimeMs,
+              winnerSide: summary.winnerSide,
+              winnerUid: summary.winnerUid,
+              status: "completed",
+              finalizedAt,
+              updatedAt: FieldValue.serverTimestamp()
+            });
+            const nextRecord = computeUpdatedDuelRecord(
+              existingRecord,
+              pairId,
+              summary.winnerUid,
+              duel.challengerUid,
+              duel.defenderUid
+            );
+            tx.set(recordRef, {
+              ...nextRecord,
+              updatedAt: FieldValue.serverTimestamp()
+            });
+          }
+          return {
+            expiredError: "Vreme za ovaj duel (30 minuta) je isteklo."
+          };
+        }
+        const targetIdx = boardNumber - 1;
+        const targetBoardSnap = boardSnaps[targetIdx];
+        if (!targetBoardSnap?.exists) {
+          throw new HttpError(404, "Tabla duela nije prona\u0111ena.");
+        }
+        const targetBoard = targetBoardSnap.data();
+        if (targetBoard.gameType !== session.gameType) {
+          throw new HttpError(400, "Tip igre sesije ne odgovara ovoj tabli.");
+        }
+        if (targetBoard.status === "resolved") {
+          throw new HttpError(409, "Ova tabla je ve\u0107 re\u0161ena.");
+        }
+        let side;
+        if (callerUid === duel.challengerUid) {
+          if (targetBoard.status === "challenger_done") {
+            throw new HttpError(409, "Ve\u0107 si odigrao ovu tablu.");
+          }
+          side = "challenger";
+        } else if (callerUid === duel.defenderUid) {
+          if (targetBoard.status === "defender_done") {
+            throw new HttpError(409, "Ve\u0107 si odigrao ovu tablu.");
+          }
+          side = "defender";
+        } else {
+          throw new HttpError(403, "Nisi u\u010Desnik ovog duela.");
+        }
+        const points = session.finalPoints;
+        const timeMs = session.finalTimeMs;
+        const existingPrivate = privMap.get(boardNumber);
+        const realChallengerPts = side === "challenger" ? points : existingPrivate?.challengerPoints ?? targetBoard.challengerPoints;
+        const realChallengerTime = side === "challenger" ? timeMs : existingPrivate?.challengerTimeMs ?? targetBoard.challengerTimeMs;
+        const realDefenderPts = side === "defender" ? points : existingPrivate?.defenderPoints ?? targetBoard.defenderPoints;
+        const realDefenderTime = side === "defender" ? timeMs : existingPrivate?.defenderTimeMs ?? targetBoard.defenderTimeMs;
+        const bothDone = side === "challenger" && targetBoard.status === "defender_done" || side === "defender" && targetBoard.status === "challenger_done";
+        let winnerSide = "pending";
+        let nextBoardStatus = side === "challenger" ? "challenger_done" : "defender_done";
+        if (bothDone) {
+          nextBoardStatus = "resolved";
+          if (realChallengerPts > realDefenderPts) {
+            winnerSide = "challenger";
+          } else if (realDefenderPts > realChallengerPts) {
+            winnerSide = "defender";
+          } else if (realChallengerTime < realDefenderTime) {
+            winnerSide = "challenger";
+          } else if (realDefenderTime < realChallengerTime) {
+            winnerSide = "defender";
+          } else {
+            winnerSide = "draw";
+          }
+        }
+        const nextPrivateScore = {
+          boardNumber,
+          challengerPoints: realChallengerPts,
+          challengerTimeMs: realChallengerTime,
+          defenderPoints: realDefenderPts,
+          defenderTimeMs: realDefenderTime
+        };
+        privMap.set(boardNumber, nextPrivateScore);
+        const publicChallengerPts = bothDone ? realChallengerPts : 0;
+        const publicChallengerTime = bothDone ? realChallengerTime : 0;
+        const publicDefenderPts = bothDone ? realDefenderPts : 0;
+        const publicDefenderTime = bothDone ? realDefenderTime : 0;
+        const updatedBoard = {
+          ...targetBoard,
+          challengerPoints: publicChallengerPts,
+          challengerTimeMs: publicChallengerTime,
+          defenderPoints: publicDefenderPts,
+          defenderTimeMs: publicDefenderTime,
+          winnerSide,
+          status: nextBoardStatus
+        };
+        const mergedBoards = existingBoards.map(
+          (b) => b.boardNumber === boardNumber ? updatedBoard : b
+        );
+        let cScore = 0;
+        let dScore = 0;
+        for (const b of mergedBoards) {
+          if (b.winnerSide === "challenger") cScore += 1;
+          if (b.winnerSide === "defender") dScore += 1;
+        }
+        const allBoardsPlayed = mergedBoards.length === 5 && mergedBoards.every((b) => b.status === "resolved");
+        const shouldCompleteNow = allBoardsPlayed && !duel.finalizedAt;
+        const wonBoard = nextBoardStatus === "resolved" && winnerSide !== "draw" ? winnerSide === side : void 0;
+        tx.set(privRefs[targetIdx], {
+          ...nextPrivateScore,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        tx.update(boardRefs[targetIdx], {
+          challengerPoints: publicChallengerPts,
+          challengerTimeMs: publicChallengerTime,
+          defenderPoints: publicDefenderPts,
+          defenderTimeMs: publicDefenderTime,
+          winnerSide,
+          status: nextBoardStatus,
+          updatedAt: FieldValue.serverTimestamp()
+        });
+        let updatedDuel = {
+          ...duel,
+          challengerScore: cScore,
+          defenderScore: dScore
+        };
+        if (shouldCompleteNow) {
+          const summary = resolveDuelFinalSummary(duel, mergedBoards);
+          const finalizedAt = new Date(nowMs).toISOString();
+          tx.update(duelRef, {
+            challengerScore: summary.challengerScore,
+            defenderScore: summary.defenderScore,
+            challengerTotalPoints: summary.challengerTotalPoints,
+            defenderTotalPoints: summary.defenderTotalPoints,
+            challengerTotalTimeMs: summary.challengerTotalTimeMs,
+            defenderTotalTimeMs: summary.defenderTotalTimeMs,
+            winnerSide: summary.winnerSide,
+            winnerUid: summary.winnerUid,
+            status: "completed",
+            finalizedAt,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          const nextRecord = computeUpdatedDuelRecord(
+            existingRecord,
+            pairId,
+            summary.winnerUid,
+            duel.challengerUid,
+            duel.defenderUid
+          );
+          tx.set(recordRef, {
+            ...nextRecord,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+          updatedDuel = {
+            ...duel,
+            challengerScore: summary.challengerScore,
+            defenderScore: summary.defenderScore,
+            challengerTotalPoints: summary.challengerTotalPoints,
+            defenderTotalPoints: summary.defenderTotalPoints,
+            challengerTotalTimeMs: summary.challengerTotalTimeMs,
+            defenderTotalTimeMs: summary.defenderTotalTimeMs,
+            winnerSide: summary.winnerSide,
+            winnerUid: summary.winnerUid,
+            status: "completed",
+            finalizedAt
+          };
+        } else {
+          tx.update(duelRef, {
+            challengerScore: cScore,
+            defenderScore: dScore,
+            updatedAt: FieldValue.serverTimestamp()
+          });
+        }
+        tx.update(sessionRef, { battleSettled: true });
+        return {
+          duel: updatedDuel,
+          board: updatedBoard,
+          wonBoard,
+          points,
+          timeMs
+        };
+      });
+      if ("expiredError" in txOutcome && txOutcome.expiredError) {
+        throw new HttpError(400, txOutcome.expiredError);
+      }
+      return txOutcome;
     }
   };
 }
@@ -4453,7 +5315,12 @@ function createApiApp(options) {
     });
   });
   async function resolveStartContext(body, gameType, uid, nowMs) {
-    if (body?.battleId !== void 0 && body?.battleId !== null && body?.battleId !== "") {
+    const hasBattleId = body?.battleId !== void 0 && body?.battleId !== null && body?.battleId !== "";
+    const hasDuelId = body?.duelId !== void 0 && body?.duelId !== null && body?.duelId !== "";
+    if (hasBattleId && hasDuelId) {
+      throw new HttpError(400, "Neispravan zahtev: ne mo\u017Ee i battleId i duelId istovremeno.");
+    }
+    if (hasBattleId) {
       const battleId = typeof body.battleId === "string" ? body.battleId.trim() : "";
       const boardNumber = Number(body.boardNumber);
       if (!battleId || battleId.length > 128 || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > 5) {
@@ -4475,12 +5342,51 @@ function createApiApp(options) {
         generatorSeed: seedKey2
       };
     }
+    if (hasDuelId) {
+      const duelId = typeof body.duelId === "string" ? body.duelId.trim() : "";
+      const boardNumber = Number(body.boardNumber);
+      if (!duelId || duelId.length > 128 || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > 5) {
+        throw new HttpError(400, "Neispravan ID duela ili broj table.");
+      }
+      const { seedKey: seedKey2, duelEndsAtMs } = await options.store.getDuelStartEligibility(
+        duelId,
+        boardNumber,
+        gameType,
+        uid,
+        nowMs
+      );
+      return {
+        mode: "duel",
+        duelId,
+        boardNumber,
+        battleEndsAtMs: duelEndsAtMs,
+        seedKey: seedKey2,
+        generatorSeed: seedKey2
+      };
+    }
     const seedKey = `practice_${gameType}_${crypto3.randomUUID()}`;
     return {
       mode: "practice",
       seedKey,
       generatorSeed: seedKey
     };
+  }
+  function buildContextSessionFields(ctx) {
+    if (ctx.battleId) {
+      return {
+        battleId: ctx.battleId,
+        boardNumber: ctx.boardNumber,
+        ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
+      };
+    }
+    if (ctx.duelId) {
+      return {
+        duelId: ctx.duelId,
+        boardNumber: ctx.boardNumber,
+        ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
+      };
+    }
+    return {};
   }
   app.post("/api/clan/join", requireAuth, async (req, res) => {
     const customClanName = typeof req.body?.customClanName === "string" ? req.body.customClanName : void 0;
@@ -4580,13 +5486,25 @@ function createApiApp(options) {
   });
   app.post("/api/battle/submit-board", requireAuth, async (req, res) => {
     const battleId = typeof req.body?.battleId === "string" ? req.body.battleId.trim() : "";
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
     const boardNumber = Number(req.body?.boardNumber);
     const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
-    if (!battleId || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > 5 || !sessionId) {
+    if (!battleId && !duelId || battleId && duelId || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > 5 || !sessionId) {
       res.status(400).json({ error: "Neispravni podaci za upis rezultata table." });
       return;
     }
     try {
+      if (duelId) {
+        const result2 = await options.store.settleDuelBoard(
+          duelId,
+          boardNumber,
+          sessionId,
+          req.uid,
+          now()
+        );
+        res.json(result2);
+        return;
+      }
       const result = await options.store.settleBattleBoard(
         battleId,
         boardNumber,
@@ -4597,6 +5515,104 @@ function createApiApp(options) {
       res.json(result);
     } catch (err) {
       sendError(res, err, "Gre\u0161ka pri upisu rezultata table.");
+    }
+  });
+  app.post("/api/duel/create", requireAuth, async (req, res) => {
+    const targetUid = typeof req.body?.targetUid === "string" ? req.body.targetUid.trim() : "";
+    if (!targetUid || targetUid.length > 128) {
+      res.status(400).json({ error: "Nedostaje ID prijatelja za duel." });
+      return;
+    }
+    try {
+      const created = await options.store.createDuel(
+        { callerUid: req.uid, targetUid },
+        now()
+      );
+      res.json(created);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri slanju izazova za prijateljski duel.");
+    }
+  });
+  app.post("/api/duel/accept", requireAuth, async (req, res) => {
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: "Nedostaje ID duela." });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid, action: "accept" },
+        now()
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri prihvatanju duela.");
+    }
+  });
+  app.post("/api/duel/decline", requireAuth, async (req, res) => {
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: "Nedostaje ID duela." });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid, action: "decline" },
+        now()
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri odbijanju duela.");
+    }
+  });
+  app.post("/api/duel/cancel", requireAuth, async (req, res) => {
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: "Nedostaje ID duela." });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid, action: "cancel" },
+        now()
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri otkazivanju duela.");
+    }
+  });
+  app.post("/api/duel/finalize", requireAuth, async (req, res) => {
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: "Nedostaje ID duela." });
+      return;
+    }
+    try {
+      const result = await options.store.finalizeDuel(duelId, now());
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri zatvaranju duela.");
+    }
+  });
+  app.post("/api/duel/submit-board", requireAuth, async (req, res) => {
+    const duelId = typeof req.body?.duelId === "string" ? req.body.duelId.trim() : "";
+    const boardNumber = Number(req.body?.boardNumber);
+    const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+    if (!duelId || duelId.length > 128 || !Number.isInteger(boardNumber) || boardNumber < 1 || boardNumber > 5 || !sessionId) {
+      res.status(400).json({ error: "Neispravni podaci za upis rezultata table duela." });
+      return;
+    }
+    try {
+      const result = await options.store.settleDuelBoard(
+        duelId,
+        boardNumber,
+        sessionId,
+        req.uid,
+        now()
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, "Gre\u0161ka pri upisu rezultata table duela.");
     }
   });
   const playoffRateLimit = createRateLimiter({
@@ -4658,11 +5674,7 @@ function createApiApp(options) {
         mode: ctx.mode,
         gameType: "slagalica",
         seedKey: ctx.seedKey,
-        ...ctx.battleId ? {
-          battleId: ctx.battleId,
-          boardNumber: ctx.boardNumber,
-          ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
-        } : {},
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -4758,11 +5770,7 @@ function createApiApp(options) {
         mode: ctx.mode,
         gameType: "moj_broj",
         seedKey: ctx.seedKey,
-        ...ctx.battleId ? {
-          battleId: ctx.battleId,
-          boardNumber: ctx.boardNumber,
-          ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
-        } : {},
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -4858,11 +5866,7 @@ function createApiApp(options) {
         mode: ctx.mode,
         gameType: "spojnice",
         seedKey: ctx.seedKey,
-        ...ctx.battleId ? {
-          battleId: ctx.battleId,
-          boardNumber: ctx.boardNumber,
-          ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
-        } : {},
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -5023,11 +6027,7 @@ function createApiApp(options) {
         mode: ctx.mode,
         gameType: "skocko",
         seedKey: ctx.seedKey,
-        ...ctx.battleId ? {
-          battleId: ctx.battleId,
-          boardNumber: ctx.boardNumber,
-          ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
-        } : {},
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -5189,11 +6189,7 @@ function createApiApp(options) {
         mode: ctx.mode,
         gameType: "asocijacije",
         seedKey: ctx.seedKey,
-        ...ctx.battleId ? {
-          battleId: ctx.battleId,
-          boardNumber: ctx.boardNumber,
-          ...ctx.battleEndsAtMs !== void 0 ? { battleEndsAt: ctx.battleEndsAtMs } : {}
-        } : {},
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,

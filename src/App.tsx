@@ -31,7 +31,9 @@ import type {
   ClanBattleDoc,
   ClanDoc,
   CrestConfig,
+  DuelRecordDoc,
   FacultyFirestoreState,
+  FriendlyDuelDoc,
   FriendshipDoc,
   PlayoffTournamentDoc,
   StudyYear,
@@ -50,6 +52,8 @@ import {
   joinMyClanOnServer,
   subscribeClan,
   subscribeFacultyBattles,
+  subscribeMyDuelRecords,
+  subscribeMyFriendlyDuels,
   subscribeMyFriendships,
   subscribePlayoffTournament,
   syncCurrentPlayoffTournament,
@@ -59,6 +63,7 @@ import {
 import { ClanBattlesAndPlayoffView } from './components/ClanBattlesAndPlayoffView';
 import { ClanDetailModal } from './components/ClanDetailModal';
 import { CrestBuilderModal } from './components/CrestBuilderModal';
+import { FriendlyDuelModal } from './components/FriendlyDuelModal';
 import { InstallPromptModal } from './components/InstallPromptModal';
 import { LeaderboardsView } from './components/LeaderboardsView';
 import { NoviSadMap } from './components/NoviSadMap';
@@ -122,6 +127,9 @@ export default function App() {
   const [facultyStates, setFacultyStates] = useState<FacultyFirestoreState[]>([]);
   const [battles, setBattles] = useState<ClanBattleDoc[]>([]);
   const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [friendlyDuels, setFriendlyDuels] = useState<FriendlyDuelDoc[]>([]);
+  const [duelRecords, setDuelRecords] = useState<DuelRecordDoc[]>([]);
+  const [activeDuel, setActiveDuel] = useState<FriendlyDuelDoc | null>(null);
   const [playoff, setPlayoff] = useState<PlayoffTournamentDoc | null>(null);
 
   const [preselectedDefender, setPreselectedDefender] = useState<ClanDoc | null>(null);
@@ -263,6 +271,9 @@ export default function App() {
           setNeedsOnboarding(false);
           setBattles([]);
           setFriendships([]);
+          setFriendlyDuels([]);
+          setDuelRecords([]);
+          setActiveDuel(null);
           await loadWorldData(null);
         }
       } catch (err) {
@@ -280,10 +291,12 @@ export default function App() {
     };
   }, [loadWorldData]);
 
-  // Live onSnapshot listeners for user's clan & faculty battles (auto-cleanup on logout/change)
+  // Live onSnapshot listeners for user's clan, battles, friendships & friendly duels
   useEffect(() => {
     if (!firebaseUser || !profile) {
       setBattles([]);
+      setFriendlyDuels([]);
+      setDuelRecords([]);
       return;
     }
 
@@ -305,10 +318,20 @@ export default function App() {
       setFriendships(liveFriendships);
     });
 
+    const unsubDuels = subscribeMyFriendlyDuels(profile.uid, (liveDuels) => {
+      setFriendlyDuels(liveDuels);
+    });
+
+    const unsubDuelRecords = subscribeMyDuelRecords(profile.uid, (liveRecords) => {
+      setDuelRecords(liveRecords);
+    });
+
     return () => {
       unsubBattles();
       unsubClan();
       unsubFriendships();
+      unsubDuels();
+      unsubDuelRecords();
     };
   }, [firebaseUser, profile?.uid, profile?.facultyId, profile?.clanId]);
 
@@ -480,6 +503,18 @@ export default function App() {
     { id: 'profile', label: 'Profil', icon: UserIcon },
   ];
 
+  const profileAlertCount = profile
+    ? friendlyDuels.filter((d) => {
+        if (d.status !== 'pending' || d.defenderUid !== profile.uid) return false;
+        const exp =
+          typeof d.inviteExpiresAtMs === 'number'
+            ? d.inviteExpiresAtMs
+            : new Date(d.inviteExpiresAt).getTime();
+        return !Number.isFinite(exp) || Date.now() < exp;
+      }).length +
+      friendships.filter((f) => f.status === 'pending' && f.addresseeId === profile.uid).length
+    : 0;
+
   return (
     <div className="min-h-screen w-full overflow-x-clip text-[#2A1D12] flex flex-col">
       {/* 3-Zone Top Bar Contract */}
@@ -497,18 +532,24 @@ export default function App() {
         <nav className="hidden md:flex items-center gap-3.5 lg:gap-7 text-xs lg:text-sm font-semibold min-w-0">
           {navItems.map((item) => {
             const active = activeTab === item.id;
+            const badgeCount = item.id === 'profile' ? profileAlertCount : 0;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 inline-flex items-center gap-1.5 ${
                   active
                     ? 'text-[#9E2A2B] border-[#9E2A2B]'
                     : 'text-[#5C442E] border-transparent hover:text-[#2A1D12]'
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {badgeCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-[#9E2A2B] text-[#FAF3E6] text-[10px] font-mono-nums font-bold leading-none">
+                    {badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -703,6 +744,9 @@ export default function App() {
               clan={(myClan ?? fallbackProfileClan)!}
               allClans={clans}
               friendships={friendships}
+              friendlyDuels={friendlyDuels}
+              duelRecords={duelRecords}
+              onOpenDuel={(duel) => setActiveDuel(duel)}
               onRefreshFriends={async () => {
                 const f = await fetchMyFriendships(profile.uid);
                 setFriendships(f);
@@ -718,16 +762,24 @@ export default function App() {
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
+          const badgeCount = item.id === 'profile' ? profileAlertCount : 0;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`h-full flex flex-col items-center justify-center gap-0.5 ${
+              className={`relative h-full flex flex-col items-center justify-center gap-0.5 ${
                 active ? 'text-[#9E2A2B]' : 'text-[#6A5037]'
               }`}
             >
-              <Icon className="w-5 h-5" />
+              <div className="relative">
+                <Icon className="w-5 h-5" />
+                {badgeCount > 0 && (
+                  <span className="absolute -top-1.5 -right-2 px-1 min-w-[16px] h-4 rounded-full bg-[#9E2A2B] text-[#FAF3E6] text-[10px] font-mono-nums font-bold flex items-center justify-center leading-none">
+                    {badgeCount}
+                  </span>
+                )}
+              </div>
               <span className="text-[10px] font-semibold whitespace-nowrap">{item.label}</span>
             </button>
           );
@@ -766,6 +818,16 @@ export default function App() {
             );
           }}
           onClose={() => setInspectedClan(null)}
+        />
+      )}
+
+      {activeDuel && profile && (
+        <FriendlyDuelModal
+          initialDuel={activeDuel}
+          profile={profile}
+          duelRecords={duelRecords}
+          onSwitchDuel={(nextDuel) => setActiveDuel(nextDuel)}
+          onClose={() => setActiveDuel(null)}
         />
       )}
 

@@ -7,7 +7,7 @@ import type { GameFinishResult } from './MiniGameArena';
 type SkockoSymbol = 'skocko' | 'tref' | 'pik' | 'herc' | 'karo' | 'zvezda';
 
 interface Props {
-  battleContext?: { battleId: string; boardNumber: number };
+  battleContext?: { battleId?: string; duelId?: string; boardNumber: number };
   onComplete: (result: GameFinishResult) => void;
 }
 

@@ -194,21 +194,31 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
     });
   });
 
-  // Helper to resolve battle vs practice start context (never trusts client seedKey)
+  // Helper to resolve battle vs duel vs practice start context (never trusts client seedKey)
   async function resolveStartContext(
     body: Record<string, unknown>,
     gameType: MiniGameType,
     uid: string,
     nowMs: number,
   ): Promise<{
-    mode: 'practice' | 'battle';
+    mode: 'practice' | 'battle' | 'duel';
     seedKey: string;
     generatorSeed: string;
     battleId?: string;
+    duelId?: string;
     boardNumber?: number;
     battleEndsAtMs?: number;
   }> {
-    if (body?.battleId !== undefined && body?.battleId !== null && body?.battleId !== '') {
+    const hasBattleId =
+      body?.battleId !== undefined && body?.battleId !== null && body?.battleId !== '';
+    const hasDuelId =
+      body?.duelId !== undefined && body?.duelId !== null && body?.duelId !== '';
+
+    if (hasBattleId && hasDuelId) {
+      throw new HttpError(400, 'Neispravan zahtev: ne može i battleId i duelId istovremeno.');
+    }
+
+    if (hasBattleId) {
       const battleId = typeof body.battleId === 'string' ? body.battleId.trim() : '';
       const boardNumber = Number(body.boardNumber);
       if (
@@ -237,12 +247,64 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       };
     }
 
+    if (hasDuelId) {
+      const duelId = typeof body.duelId === 'string' ? body.duelId.trim() : '';
+      const boardNumber = Number(body.boardNumber);
+      if (
+        !duelId ||
+        duelId.length > 128 ||
+        !Number.isInteger(boardNumber) ||
+        boardNumber < 1 ||
+        boardNumber > 5
+      ) {
+        throw new HttpError(400, 'Neispravan ID duela ili broj table.');
+      }
+      const { seedKey, duelEndsAtMs } = await options.store.getDuelStartEligibility(
+        duelId,
+        boardNumber,
+        gameType,
+        uid,
+        nowMs,
+      );
+      return {
+        mode: 'duel',
+        duelId,
+        boardNumber,
+        battleEndsAtMs: duelEndsAtMs,
+        seedKey,
+        generatorSeed: seedKey,
+      };
+    }
+
     const seedKey = `practice_${gameType}_${crypto.randomUUID()}`;
     return {
       mode: 'practice',
       seedKey,
       generatorSeed: seedKey,
     };
+  }
+
+  function buildContextSessionFields(ctx: {
+    battleId?: string;
+    duelId?: string;
+    boardNumber?: number;
+    battleEndsAtMs?: number;
+  }): Partial<GameSessionDoc> {
+    if (ctx.battleId) {
+      return {
+        battleId: ctx.battleId,
+        boardNumber: ctx.boardNumber,
+        ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+      };
+    }
+    if (ctx.duelId) {
+      return {
+        duelId: ctx.duelId,
+        boardNumber: ctx.boardNumber,
+        ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
+      };
+    }
+    return {};
   }
 
   // -------------------------------------------------------------------------
@@ -372,10 +434,12 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
 
   app.post('/api/battle/submit-board', requireAuth, async (req: AuthenticatedRequest, res) => {
     const battleId = typeof req.body?.battleId === 'string' ? req.body.battleId.trim() : '';
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
     const boardNumber = Number(req.body?.boardNumber);
     const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
     if (
-      !battleId ||
+      (!battleId && !duelId) ||
+      (battleId && duelId) ||
       !Number.isInteger(boardNumber) ||
       boardNumber < 1 ||
       boardNumber > 5 ||
@@ -385,6 +449,17 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       return;
     }
     try {
+      if (duelId) {
+        const result = await options.store.settleDuelBoard(
+          duelId,
+          boardNumber,
+          sessionId,
+          req.uid!,
+          now(),
+        );
+        res.json(result);
+        return;
+      }
       const result = await options.store.settleBattleBoard(
         battleId,
         boardNumber,
@@ -395,6 +470,120 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
       res.json(result);
     } catch (err) {
       sendError(res, err, 'Greška pri upisu rezultata table.');
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // FRIENDLY 1v1 DUEL ROUTES (Zero points / XP / stats side effects)
+  // -------------------------------------------------------------------------
+  app.post('/api/duel/create', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const targetUid = typeof req.body?.targetUid === 'string' ? req.body.targetUid.trim() : '';
+    if (!targetUid || targetUid.length > 128) {
+      res.status(400).json({ error: 'Nedostaje ID prijatelja za duel.' });
+      return;
+    }
+    try {
+      const created = await options.store.createDuel(
+        { callerUid: req.uid!, targetUid },
+        now(),
+      );
+      res.json(created);
+    } catch (err) {
+      sendError(res, err, 'Greška pri slanju izazova za prijateljski duel.');
+    }
+  });
+
+  app.post('/api/duel/accept', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: 'Nedostaje ID duela.' });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid!, action: 'accept' },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri prihvatanju duela.');
+    }
+  });
+
+  app.post('/api/duel/decline', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: 'Nedostaje ID duela.' });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid!, action: 'decline' },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri odbijanju duela.');
+    }
+  });
+
+  app.post('/api/duel/cancel', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: 'Nedostaje ID duela.' });
+      return;
+    }
+    try {
+      const result = await options.store.respondToDuelInvite(
+        { duelId, callerUid: req.uid!, action: 'cancel' },
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri otkazivanju duela.');
+    }
+  });
+
+  app.post('/api/duel/finalize', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
+    if (!duelId || duelId.length > 128) {
+      res.status(400).json({ error: 'Nedostaje ID duela.' });
+      return;
+    }
+    try {
+      const result = await options.store.finalizeDuel(duelId, now());
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri zatvaranju duela.');
+    }
+  });
+
+  app.post('/api/duel/submit-board', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const duelId = typeof req.body?.duelId === 'string' ? req.body.duelId.trim() : '';
+    const boardNumber = Number(req.body?.boardNumber);
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    if (
+      !duelId ||
+      duelId.length > 128 ||
+      !Number.isInteger(boardNumber) ||
+      boardNumber < 1 ||
+      boardNumber > 5 ||
+      !sessionId
+    ) {
+      res.status(400).json({ error: 'Neispravni podaci za upis rezultata table duela.' });
+      return;
+    }
+    try {
+      const result = await options.store.settleDuelBoard(
+        duelId,
+        boardNumber,
+        sessionId,
+        req.uid!,
+        now(),
+      );
+      res.json(result);
+    } catch (err) {
+      sendError(res, err, 'Greška pri upisu rezultata table duela.');
     }
   });
 
@@ -465,13 +654,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'slagalica',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId
-          ? {
-              battleId: ctx.battleId,
-              boardNumber: ctx.boardNumber,
-              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
-            }
-          : {}),
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -573,13 +756,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'moj_broj',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId
-          ? {
-              battleId: ctx.battleId,
-              boardNumber: ctx.boardNumber,
-              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
-            }
-          : {}),
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -680,13 +857,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'spojnice',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId
-          ? {
-              battleId: ctx.battleId,
-              boardNumber: ctx.boardNumber,
-              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
-            }
-          : {}),
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -860,13 +1031,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'skocko',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId
-          ? {
-              battleId: ctx.battleId,
-              boardNumber: ctx.boardNumber,
-              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
-            }
-          : {}),
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,
@@ -1039,13 +1204,7 @@ export function createApiApp(options: CreateApiAppOptions): express.Express {
         mode: ctx.mode,
         gameType: 'asocijacije',
         seedKey: ctx.seedKey,
-        ...(ctx.battleId
-          ? {
-              battleId: ctx.battleId,
-              boardNumber: ctx.boardNumber,
-              ...(ctx.battleEndsAtMs !== undefined ? { battleEndsAt: ctx.battleEndsAtMs } : {}),
-            }
-          : {}),
+        ...buildContextSessionFields(ctx),
         startedAt: nowMs,
         expiresAt: nowMs + durationMs + ROUND_GRACE_MS,
         durationMs,

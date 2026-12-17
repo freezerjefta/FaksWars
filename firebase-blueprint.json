@@ -211,6 +211,50 @@
       },
       "required": ["id", "weekLabel", "status", "championClanId", "championClanName", "championFacultyId", "matches", "updatedAt"]
     },
+    "FriendlyDuel": {
+      "title": "FriendlyDuel",
+      "description": "1v1 friendly Best-of-5 duel between two accepted friends (zero points/XP/stats impact)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pairId": { "type": "string", "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantUids": { "type": "array" },
+        "challengerUid": { "type": "string", "maxLength": 128 },
+        "challengerUsername": { "type": "string", "maxLength": 32 },
+        "challengerAvatarConfig": { "type": "object" },
+        "defenderUid": { "type": "string", "maxLength": 128 },
+        "defenderUsername": { "type": "string", "maxLength": 32 },
+        "defenderAvatarConfig": { "type": "object" },
+        "status": { "type": "string", "enum": ["pending", "active", "completed", "expired", "declined", "cancelled"] },
+        "challengerScore": { "type": "integer" },
+        "defenderScore": { "type": "integer" },
+        "winnerSide": { "type": "string", "enum": ["pending", "challenger", "defender", "draw"] },
+        "winnerUid": { "type": "string", "maxLength": 128 },
+        "inviteExpiresAt": { "type": "string", "format": "date-time" },
+        "inviteExpiresAtMs": { "type": "integer" },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "pairId", "participantUids", "challengerUid", "challengerUsername", "defenderUid", "defenderUsername", "status", "challengerScore", "defenderScore", "winnerSide", "winnerUid", "inviteExpiresAt", "inviteExpiresAtMs", "createdAtMs"]
+    },
+    "DuelRecord": {
+      "title": "DuelRecord",
+      "description": "Server-only head-to-head score record between a pair of friends",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uidA": { "type": "string", "maxLength": 128 },
+        "uidB": { "type": "string", "maxLength": 128 },
+        "participantUids": { "type": "array" },
+        "winsA": { "type": "integer" },
+        "winsB": { "type": "integer" },
+        "draws": { "type": "integer" },
+        "totalDuels": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uidA", "uidB", "participantUids", "winsA", "winsB", "draws", "totalDuels"]
+    },
     "GameSession": {
       "title": "GameSession",
       "description": "Server-only anti-cheat mini-game session holding secrets, clues, attempts, and timing",
@@ -302,6 +346,22 @@
     "/playoff_tournaments/{tournamentId}": {
       "schema": { "$ref": "#/entities/PlayoffTournament" },
       "description": "Saturday Faks Ratovi knockout tournament state"
+    },
+    "/friendly_duels/{duelId}": {
+      "schema": { "$ref": "#/entities/FriendlyDuel" },
+      "description": "1v1 friendly duels readable only by the two participants, mutated server-only"
+    },
+    "/friendly_duels/{duelId}/boards/{boardNumber}": {
+      "schema": { "$ref": "#/entities/BattleBoard" },
+      "description": "5 mini-game boards inside a friendly duel"
+    },
+    "/friendly_duels/{duelId}/private_scores/{boardNumber}": {
+      "schema": { "$ref": "#/entities/BattleBoardPrivateScore" },
+      "description": "Server-only private scores hidden until both players complete the board"
+    },
+    "/duel_records/{pairId}": {
+      "schema": { "$ref": "#/entities/DuelRecord" },
+      "description": "Head-to-head friendly duel score counter readable only by the pair"
     },
     "/game_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/GameSession" },

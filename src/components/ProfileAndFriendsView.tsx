@@ -5,6 +5,7 @@ import {
   Flame,
   Lock,
   Search,
+  Swords,
   Upload,
   UserCheck,
   UserPlus,
@@ -15,18 +16,24 @@ import {
   AVATAR_FRAMES,
   AVATAR_GALLERY,
   formatClanSubtitle,
+  getCanonicalPairId,
   MINI_GAME_META,
   NOVI_SAD_FACULTIES,
 } from '../../shared/noviSadData';
 import type {
   AvatarConfig,
   ClanDoc,
+  DuelRecordDoc,
+  FriendlyDuelDoc,
   FriendshipDoc,
   MiniGameType,
   UserProfilePublic,
 } from '../../shared/types';
 import {
   acceptFriendRequest,
+  acceptFriendlyDuel,
+  createFriendlyDuel,
+  declineFriendlyDuel,
   getUserProfile,
   removeFriendship,
   searchStudentsByUsername,
@@ -40,6 +47,9 @@ interface Props {
   clan: ClanDoc;
   allClans: ClanDoc[];
   friendships: FriendshipDoc[];
+  friendlyDuels: FriendlyDuelDoc[];
+  duelRecords: DuelRecordDoc[];
+  onOpenDuel: (duel: FriendlyDuelDoc) => void;
   onRefreshFriends: () => Promise<void>;
   onSaveAvatar: (avatarConfig: AvatarConfig) => Promise<void>;
 }
@@ -49,6 +59,9 @@ export function ProfileAndFriendsView({
   clan,
   allClans,
   friendships,
+  friendlyDuels,
+  duelRecords,
+  onOpenDuel,
   onRefreshFriends,
   onSaveAvatar,
 }: Props) {
@@ -63,6 +76,8 @@ export function ProfileAndFriendsView({
   const requestedFriendUidsRef = useRef<Set<string>>(new Set());
   const [inspectedFriend, setInspectedFriend] = useState<UserProfilePublic | null>(null);
   const [feedback, setFeedback] = useState('');
+  const [duelBusyKey, setDuelBusyKey] = useState('');
+  const [duelError, setDuelError] = useState('');
 
   useEffect(() => {
     const targetUids = Array.from(
@@ -190,6 +205,75 @@ export function ProfileAndFriendsView({
     (f) => f.status === 'pending' && f.addresseeId === profile.uid,
   );
   const acceptedFriends = friendships.filter((f) => f.status === 'accepted');
+
+  const nowMs = Date.now();
+  const isDuelLive = (d: FriendlyDuelDoc) => {
+    if (d.status === 'active') return true;
+    if (d.status === 'pending') {
+      const exp =
+        typeof d.inviteExpiresAtMs === 'number'
+          ? d.inviteExpiresAtMs
+          : new Date(d.inviteExpiresAt).getTime();
+      return Number.isFinite(exp) ? nowMs < exp : true;
+    }
+    return false;
+  };
+
+  const incomingDuelInvites = friendlyDuels.filter(
+    (d) => d.status === 'pending' && d.defenderUid === profile.uid && isDuelLive(d),
+  );
+  const activeOrRecentDuels = friendlyDuels
+    .filter((d) => !(d.status === 'pending' && d.defenderUid === profile.uid && isDuelLive(d)))
+    .slice(0, 5);
+
+  function getPairH2H(otherUid: string): { myWins: number; oppWins: number; total: number } {
+    const pairId = getCanonicalPairId(profile.uid, otherUid);
+    const rec = duelRecords.find((r) => r.id === pairId);
+    if (!rec) return { myWins: 0, oppWins: 0, total: 0 };
+    const myWins = rec.uidA === profile.uid ? rec.winsA : rec.winsB;
+    const oppWins = rec.uidA === profile.uid ? rec.winsB : rec.winsA;
+    return { myWins, oppWins, total: rec.totalDuels };
+  }
+
+  async function handleChallengeToDuel(targetUid: string) {
+    setDuelBusyKey(`challenge_${targetUid}`);
+    setDuelError('');
+    try {
+      const created = await createFriendlyDuel(targetUid);
+      onOpenDuel(created.duel);
+    } catch (err) {
+      setDuelError(
+        err instanceof Error ? err.message : 'Slanje izazova za prijateljski duel nije uspelo.',
+      );
+    } finally {
+      setDuelBusyKey('');
+    }
+  }
+
+  async function handleAcceptDuelInvite(duel: FriendlyDuelDoc) {
+    setDuelBusyKey(`accept_${duel.id}`);
+    setDuelError('');
+    try {
+      const res = await acceptFriendlyDuel(duel.id);
+      onOpenDuel(res.duel);
+    } catch (err) {
+      setDuelError(err instanceof Error ? err.message : 'Prihvatanje duela nije uspelo.');
+    } finally {
+      setDuelBusyKey('');
+    }
+  }
+
+  async function handleDeclineDuelInvite(duelId: string) {
+    setDuelBusyKey(`decline_${duelId}`);
+    setDuelError('');
+    try {
+      await declineFriendlyDuel(duelId);
+    } catch (err) {
+      setDuelError(err instanceof Error ? err.message : 'Odbijanje duela nije uspelo.');
+    } finally {
+      setDuelBusyKey('');
+    }
+  }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -503,6 +587,67 @@ export function ProfileAndFriendsView({
             </div>
           )}
 
+          {/* Incoming Friendly Duel Invites */}
+          {(incomingDuelInvites.length > 0 || duelError) && (
+            <div className="space-y-2 border-t border-[#D5C09D] pt-3">
+              {duelError && (
+                <div className="px-3 py-2 rounded-xl bg-[#9E2A2B]/12 border border-[#9E2A2B]/40 text-xs font-semibold text-[#7F1D1D]">
+                  {duelError}
+                </div>
+              )}
+              {incomingDuelInvites.length > 0 && (
+                <>
+                  <div className="text-xs text-[#9E2A2B] font-semibold flex items-center gap-1.5">
+                    <Swords className="w-3.5 h-3.5" />
+                    Pozivi za prijateljski duel ({incomingDuelInvites.length})
+                  </div>
+                  {incomingDuelInvites.map((d) => (
+                    <div
+                      key={d.id}
+                      className="p-3 rounded-xl bg-[#FBF5E8] border border-[#B47B2B] space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AvatarBadge
+                            config={d.challengerAvatarConfig}
+                            username={d.challengerUsername}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#2A1D12] truncate">
+                              {d.challengerUsername} te izaziva na 1v1 duel
+                            </div>
+                            <div className="text-[11px] text-[#6A5037]">
+                              Prijateljski duel — ne računa se za poene
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={duelBusyKey === `accept_${d.id}`}
+                          onClick={() => handleAcceptDuelInvite(d)}
+                          className="flex-1 py-1.5 px-3 rounded-lg bg-[#285E3A] hover:bg-[#1F4A2E] text-[#FAF3E6] text-xs font-bold flex items-center justify-center gap-1 disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" /> Prihvati
+                        </button>
+                        <button
+                          type="button"
+                          disabled={duelBusyKey === `decline_${d.id}`}
+                          onClick={() => handleDeclineDuelInvite(d.id)}
+                          className="py-1.5 px-3 rounded-lg bg-[#DFCCA8] hover:bg-[#D2BC92] border border-[#B59A73] text-[#7F1D1D] text-xs font-bold flex items-center justify-center gap-1 disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" /> Odbij
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          )}
+
           {/* Accepted Friends */}
           <div className="space-y-2 border-t border-[#D5C09D] pt-3">
             <div className="text-xs text-[#6A5037]">
@@ -517,10 +662,14 @@ export function ProfileAndFriendsView({
                 const otherUid = f.participants.find((id) => id !== profile.uid) ?? '';
                 const cached = friendProfiles[otherUid];
                 const isLoadingFriend = Boolean(loadingFriendUids[otherUid]);
+                const liveDuel = friendlyDuels.find(
+                  (d) => d.participantUids.includes(otherUid) && isDuelLive(d),
+                );
+                const h2h = getPairH2H(otherUid);
                 return (
                   <div
                     key={f.id}
-                    className="p-3 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] flex items-center justify-between gap-2"
+                    className="p-3 rounded-xl bg-[#EAD9BC] border border-[#C7AE88] flex flex-wrap items-center justify-between gap-2"
                   >
                     <button
                       type="button"
@@ -532,22 +681,101 @@ export function ProfileAndFriendsView({
                       ) : (
                         <UserCheck className="w-4 h-4 text-[#285E3A] shrink-0" />
                       )}
-                      <span className="text-sm font-medium text-[#2A1D12] truncate">
-                        {cached?.username || (isLoadingFriend ? 'Učitavanje...' : 'Nepoznat korisnik')}
-                      </span>
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-[#2A1D12] truncate">
+                          {cached?.username || (isLoadingFriend ? 'Učitavanje...' : 'Nepoznat korisnik')}
+                        </div>
+                        {h2h.total > 0 && (
+                          <div className="text-[10px] font-mono-nums text-[#6A5037]">
+                            Duel skor: {h2h.myWins}–{h2h.oppWins}
+                          </div>
+                        )}
+                      </div>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleInspect(otherUid)}
-                      className="text-xs text-[#9E2A2B] font-semibold hover:underline shrink-0"
-                    >
-                      Profil
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {liveDuel ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenDuel(liveDuel)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#9E2A2B]/15 border border-[#9E2A2B]/40 text-[#9E2A2B] text-xs font-bold flex items-center gap-1 hover:bg-[#9E2A2B]/25"
+                        >
+                          <Swords className="w-3.5 h-3.5" />
+                          {liveDuel.status === 'active' ? 'Otvori duel' : 'Poziv poslat'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={duelBusyKey === `challenge_${otherUid}`}
+                          onClick={() => handleChallengeToDuel(otherUid)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <Swords className="w-3.5 h-3.5" /> Izazovi na duel
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleInspect(otherUid)}
+                        className="text-xs text-[#5C442E] font-semibold hover:text-[#2A1D12] px-1.5 py-1"
+                      >
+                        Profil
+                      </button>
+                    </div>
                   </div>
                 );
               })
             )}
           </div>
+
+          {/* Active & Recent Friendly Duels */}
+          {activeOrRecentDuels.length > 0 && (
+            <div className="space-y-2 border-t border-[#D5C09D] pt-3">
+              <div className="text-xs text-[#6A5037]">Prijateljski dueli 1v1</div>
+              {activeOrRecentDuels.map((d) => {
+                const oppName =
+                  d.challengerUid === profile.uid ? d.defenderUsername : d.challengerUsername;
+                const myScore =
+                  d.challengerUid === profile.uid ? d.challengerScore : d.defenderScore;
+                const oppScore =
+                  d.challengerUid === profile.uid ? d.defenderScore : d.challengerScore;
+                const statusLabel =
+                  d.status === 'active'
+                    ? 'U toku'
+                    : d.status === 'pending'
+                      ? 'Čeka odgovor'
+                      : d.status === 'completed'
+                        ? d.winnerUid === profile.uid
+                          ? 'Pobeda'
+                          : d.winnerUid
+                            ? 'Poraz'
+                            : 'Nerešeno'
+                        : d.status === 'expired'
+                          ? 'Istekao'
+                          : d.status === 'declined'
+                            ? 'Odbijen'
+                            : 'Otkazan';
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => onOpenDuel(d)}
+                    className="w-full p-2.5 rounded-xl bg-[#EAD9BC] hover:bg-[#E1CCA8] border border-[#C7AE88] flex items-center justify-between gap-2 text-left transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#2A1D12] truncate">
+                        vs {oppName}
+                      </div>
+                      <div className="text-[11px] text-[#6A5037]">
+                        {statusLabel} · Ne računa se za poene
+                      </div>
+                    </div>
+                    <span className="font-mono-nums text-xs font-bold text-[#9E2A2B] shrink-0">
+                      {myScore} : {oppScore}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Friend Profile Inspector */}
@@ -590,6 +818,42 @@ export function ProfileAndFriendsView({
                       {fc.points} pts · {fc.wins}W / {fc.losses}L
                     </div>
                   </div>
+                </div>
+              );
+            })()}
+            {(() => {
+              const isAccepted = acceptedFriends.some((f) =>
+                f.participants.includes(inspectedFriend.uid),
+              );
+              if (!isAccepted) return null;
+              const liveDuel = friendlyDuels.find(
+                (d) => d.participantUids.includes(inspectedFriend.uid) && isDuelLive(d),
+              );
+              const h2h = getPairH2H(inspectedFriend.uid);
+              return (
+                <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs text-[#5C442E] font-mono-nums">
+                    Međusobni duel skor: <strong>{h2h.myWins} – {h2h.oppWins}</strong>
+                  </span>
+                  {liveDuel ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenDuel(liveDuel)}
+                      className="px-3.5 py-2 rounded-xl bg-[#9E2A2B]/15 border border-[#9E2A2B]/40 text-[#9E2A2B] text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Swords className="w-3.5 h-3.5" />
+                      {liveDuel.status === 'active' ? 'Otvori aktivan duel' : 'Otvori poslat poziv'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={duelBusyKey === `challenge_${inspectedFriend.uid}`}
+                      onClick={() => handleChallengeToDuel(inspectedFriend.uid)}
+                      className="px-3.5 py-2 rounded-xl bg-[#9E2A2B] hover:bg-[#822021] text-[#FAF3E6] text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Swords className="w-3.5 h-3.5" /> Izazovi na duel
+                    </button>
+                  )}
                 </div>
               );
             })()}

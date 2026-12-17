@@ -220,6 +220,12 @@ export const BATTLE_ACTIVE_DURATION_MS = 30 * 60 * 1000; // 30 minuta
 export const BATTLE_END_GRACE_MS = 5 * 1000; // 5 sekundi tolerancije na kraju bitke
 export const BATTLE_MIN_START_REMAINING_MS = 20 * 1000; // 20 sekundi
 export const BATTLE_ENDING_WARNING_MS = 2 * 60 * 1000; // 2 minuta
+export const FRIENDLY_DUEL_INVITE_TTL_MS = 24 * 60 * 60 * 1000; // 24 sata
+export const FRIENDLY_DUEL_MAX_PENDING_SENT = 5;
+
+export function getCanonicalPairId(uidA: string, uidB: string): string {
+  return [uidA, uidB].sort().join('_');
+}
 
 export function calculateBattlePoints(winnerYear: StudyYear, loserYear: StudyYear): number {
   const baseByLoserYear: Record<StudyYear, number> = {
